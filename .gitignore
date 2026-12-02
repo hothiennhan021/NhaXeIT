@@ -1,0 +1,43 @@
+# Environment & secrets (NEVER commit secrets to public repo)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local chat export & archive files
+KTHTMT_Doan.md
+nhaxe_kit.zip
+*.zip
+Project-Report-NhaXeIT-2026-2027_GiuaKy.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# AI datasets, captured face images & large raw weights
+bo_anh/
+mat/
+datasets/
+*.npy
+*.csv
+*.pt
+*.onnx
+
+# Node / Frontend
+node_modules/
+.next/
+dist/
+build/
+.vercel/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

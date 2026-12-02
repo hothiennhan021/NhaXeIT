@@ -1,0 +1,289 @@
+"""
+Nhận diện biển số end-to-end trên Raspberry Pi 4 (Nhóm Nhà xe IT).
+
+Chuỗi xử lý: ảnh (camera C270 hoặc file) -> phát hiện biển số (yolo26n)
+-> cắt vùng biển -> phát hiện ký tự (yolov10n) -> xếp ký tự (1 hoặc 2 dòng)
+-> hậu kỳ theo vị trí -> kiểm tra định dạng -> (tùy chọn) Sim_BS.
+
+Cách chạy (trong venv, thư mục ~/nhaxe):
+  python nhan_dien_bien_so.py --source 0 --n 20            # camera C270
+  python nhan_dien_bien_so.py --source anh.jpg             # 1 ảnh
+  python nhan_dien_bien_so.py --source datasets/bien_so/test/images --n 30
+  python nhan_dien_bien_so.py --source 0 --so-sanh 59X123456   # tính Sim_BS
+"""
+import argparse
+import glob
+import os
+import re
+import threading
+import time
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+MO_HINH_BIEN = "models/bien_so_yolo26n_ncnn_model"
+MO_HINH_KY_TU = "models/ky_tu_yolov10n_ncnn_model"
+IMGSZ = 640
+CONF_BIEN = 0.25
+CONF_KY_TU = 0.25
+LE_CAT = 0.05            # nới khung biển thêm 5% mỗi phía trước khi cắt
+
+# Hậu kỳ theo vị trí (biển VN: 2 số tỉnh + seri + 4-5 số)
+CHU_SANG_SO = {"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1",
+               "B": "8", "S": "5", "Z": "2", "G": "6"}
+SO_SANG_CHU = {"0": "D", "8": "B", "5": "S", "2": "Z", "6": "G", "1": "T"}
+DONG_TREN = re.compile(r"^\d{2}[A-Z][A-Z0-9]$")        # 29AB, 59X1
+DONG_DUOI = re.compile(r"^\d{4,5}$")                   # 75341, 1234
+MOT_DONG = re.compile(r"^\d{2}[A-Z][A-Z0-9]?\d{4,5}$")  # 51A12345, 51AB12345
+
+
+# ---------------------------------------------------------------- camera
+class CameraNen:
+    """Luồng nền chỉ lấy khung ra khỏi bộ đệm camera (grab, KHÔNG giải mã) để bộ đệm
+    luôn mới. Khi cần ảnh mới giải mã đúng 1 khung (retrieve, ~10-20 ms).
+    Giải mã liên tục 1280x720 ở luồng nền làm 2 mô hình chậm thêm ~60-100 ms mỗi cái
+    (đo trên Pi 4 ngày 19/11/2026), nên chỉ giải mã khi thật sự cần."""
+    def __init__(self, chi_so=0):
+        self.cap = cv2.VideoCapture(chi_so, cv2.CAP_V4L2)
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)     # C270: tối đa 1280x720
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not self.cap.isOpened():
+            raise SystemExit("Không mở được camera. Kiểm tra: ls /dev/video*")
+        self.co_khung, self.chay_tiep = False, True
+        self.khoa = threading.Lock()
+        threading.Thread(target=self._doc, daemon=True).start()
+        time.sleep(3)                       # đợi camera tự chỉnh sáng
+        if not self.co_khung:
+            raise SystemExit("Không đọc được khung hình từ camera")
+
+    def _doc(self):
+        while self.chay_tiep:
+            with self.khoa:
+                ok = self.cap.grab()        # chờ khung mới, không giải mã
+            if ok:
+                self.co_khung = True
+            else:
+                time.sleep(0.01)
+
+    def chup(self):
+        with self.khoa:                     # chờ tối đa 1 khung (~33 ms)
+            ok, f = self.cap.retrieve()     # giải mã khung vừa lấy
+        if not ok:
+            raise SystemExit("Không đọc được khung hình từ camera")
+        return f
+
+    def dong(self):
+        self.chay_tiep = False
+        time.sleep(0.1)
+        self.cap.release()
+
+
+# ------------------------------------------------------------ xử lý ký tự
+def tach_dong(hop):
+    """Tách ký tự thành 1 hoặc 2 dòng, chịu được biển bị xoay đến khoảng ±40°.
+    Thử các góc xoay, chọn góc mà 2 dòng cách nhau rõ nhất và mỗi dòng thẳng nhất.
+    Trả về (danh sách dòng, mỗi dòng là chỉ số ký tự đã xếp trái -> phải)."""
+    n = len(hop)
+    cx = (hop[:, 0] + hop[:, 2]) / 2
+    cy = (hop[:, 1] + hop[:, 3]) / 2
+    cao = float(np.median(hop[:, 3] - hop[:, 1])) if n else 1.0
+    # Tính cùng lúc cho cả 81 góc bằng ma trận (trước đây lặp từng góc, ~45-90 ms trên Pi)
+    goc = np.deg2rad(np.arange(-40, 41))
+    yr = -np.sin(goc)[:, None] * cx + np.cos(goc)[:, None] * cy      # (81 góc, n)
+    goc_1_dong = goc[int(np.argmin(yr.std(axis=1)))]
+    dong = None
+    if n >= 6:
+        tt = np.argsort(yr, axis=1)
+        ys = np.take_along_axis(yr, tt, axis=1)                         # đã sắp theo trục dọc
+        c1 = np.cumsum(ys, axis=1)
+        c2 = np.cumsum(ys ** 2, axis=1)
+        k = np.arange(3, n - 2)                                         # mỗi dòng ít nhất 3 ký tự
+        tb_t = c1[:, k - 1] / k
+        std_t = np.sqrt(np.maximum(c2[:, k - 1] / k - tb_t ** 2, 0))
+        tb_d = (c1[:, -1:] - c1[:, k - 1]) / (n - k)
+        std_d = np.sqrt(np.maximum((c2[:, -1:] - c2[:, k - 1]) / (n - k) - tb_d ** 2, 0))
+        kc = ys[:, k] - ys[:, k - 1]
+        diem = kc - (std_t + std_d)
+        a, j = np.unravel_index(int(np.argmax(diem)), diem.shape)
+        if kc[a, j] > 0.6 * cao and max(std_t[a, j], std_d[a, j]) < 0.3 * cao:
+            t, kk = goc[a], k[j]
+            dong = [tt[a, :kk], tt[a, kk:]]
+    if dong is None:
+        t = goc_1_dong
+        dong = [np.arange(n)]
+    xr = np.cos(t) * cx + np.sin(t) * cy
+    return [d[np.argsort(xr[d])] for d in dong]
+
+
+def xep_ky_tu(hop, nhan):
+    """Trả về danh sách chuỗi theo dòng, ví dụ ['29AB', '75341'] hoặc ['51A12345']."""
+    if len(nhan) == 0:
+        return []
+    return ["".join(nhan[i] for i in d) for d in tach_dong(hop)]
+
+
+def _sua(c, kieu):
+    if kieu == "so":
+        return CHU_SANG_SO.get(c, c)
+    if kieu == "chu":
+        return SO_SANG_CHU.get(c, c)
+    return c
+
+
+def hau_ky(dong):
+    """Sửa lỗi theo vị trí. Biển 2 dòng: dòng trên 'SS C X' (2 số, 1 chữ, 1 chữ/số),
+    dòng dưới toàn số. Biển 1 dòng: 2 số, 1 chữ, 1 chữ/số, còn lại là số."""
+    dong = [re.sub(r"[^A-Z0-9]", "", d.upper()) for d in dong]
+    kieu_tren = ["so", "so", "chu", "bat_ky"]
+    if len(dong) == 2:
+        tren = "".join(_sua(c, kieu_tren[i] if i < 4 else "bat_ky") for i, c in enumerate(dong[0]))
+        duoi = "".join(_sua(c, "so") for c in dong[1])
+        return [tren, duoi]
+    if len(dong) == 1:
+        return ["".join(_sua(c, kieu_tren[i] if i < 4 else "so") for i, c in enumerate(dong[0]))]
+    return dong
+
+
+def dung_dinh_dang(dong):
+    if len(dong) == 2:
+        return bool(DONG_TREN.match(dong[0]) and DONG_DUOI.match(dong[1]))
+    if len(dong) == 1:
+        return bool(MOT_DONG.match(dong[0]))
+    return False
+
+
+def levenshtein(a, b):
+    truoc = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        hien = [i]
+        for j, cb in enumerate(b, 1):
+            hien.append(min(truoc[j] + 1, hien[j - 1] + 1, truoc[j - 1] + (ca != cb)))
+        truoc = hien
+    return truoc[-1]
+
+
+def sim_bs(a, b):
+    if not a and not b:
+        return 1.0
+    return 1 - levenshtein(a, b) / max(len(a), len(b))
+
+
+# ------------------------------------------------------------- pipeline
+class NhanDienBienSo:
+    def __init__(self):
+        self.m_bien = YOLO(MO_HINH_BIEN, task="detect")
+        self.m_ky_tu = YOLO(MO_HINH_KY_TU, task="detect")
+        ten = {v: k for k, v in self.m_bien.names.items()}
+        if "plate" not in ten:
+            raise SystemExit(f"Không thấy lớp 'plate' trong {self.m_bien.names}")
+        self.lop_bien = ten["plate"]
+        print("Lớp ký tự:", list(self.m_ky_tu.names.values()))
+        # khởi động (lần chạy đầu luôn chậm)
+        gia = np.zeros((480, 640, 3), np.uint8)
+        self.m_bien(gia, imgsz=IMGSZ, verbose=False)
+        self.m_ky_tu(gia, imgsz=IMGSZ, verbose=False)
+
+    def chay(self, anh):
+        t = {}
+        s = time.perf_counter()
+        r = self.m_bien(anh, imgsz=IMGSZ, conf=CONF_BIEN, classes=[self.lop_bien], verbose=False)[0]
+        t["phat_hien_bien_ms"] = (time.perf_counter() - s) * 1000
+        if len(r.boxes) == 0:
+            return {"thay_bien": False, **t}
+
+        k = int(r.boxes.conf.argmax())
+        x1, y1, x2, y2 = r.boxes.xyxy[k].tolist()
+        conf_bien = float(r.boxes.conf[k])
+        h, w = anh.shape[:2]
+        dx, dy = (x2 - x1) * LE_CAT, (y2 - y1) * LE_CAT
+        x1, y1 = max(0, int(x1 - dx)), max(0, int(y1 - dy))
+        x2, y2 = min(w, int(x2 + dx)), min(h, int(y2 + dy))
+        vung = anh[y1:y2, x1:x2]
+
+        s = time.perf_counter()
+        rk = self.m_ky_tu(vung, imgsz=IMGSZ, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]
+        t["nhan_dang_ky_tu_ms"] = (time.perf_counter() - s) * 1000
+
+        s = time.perf_counter()
+        hop = rk.boxes.xyxy.cpu().numpy() if len(rk.boxes) else np.zeros((0, 4))
+        nhan = [self.m_ky_tu.names[int(c)] for c in rk.boxes.cls] if len(rk.boxes) else []
+        tho = xep_ky_tu(hop, nhan)
+        sua = hau_ky(tho)
+        bien = "".join(sua)
+        t["hau_ky_ms"] = (time.perf_counter() - s) * 1000
+
+        return {"thay_bien": True, "bien_so": bien, "chuoi_tho": "-".join(tho),
+                "dong": sua, "dung_dinh_dang": dung_dinh_dang(sua),
+                "tin_cay_bien": round(conf_bien, 3),
+                "tin_cay_ky_tu_tb": round(float(rk.boxes.conf.mean()), 3) if len(rk.boxes) else 0.0,
+                "so_ky_tu": len(nhan), "khung": (x1, y1, x2, y2), **t}
+
+
+def luu_anh(anh, kq, duong_dan):
+    out = anh.copy()
+    if kq.get("thay_bien"):
+        x1, y1, x2, y2 = kq["khung"]
+        cv2.rectangle(out, (x1, y1), (x2, y2), (0, 200, 0), 2)
+        cv2.putText(out, kq["bien_so"], (x1, max(20, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 0), 2)
+    cv2.imwrite(duong_dan, out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", default="0", help="0 = camera, hoặc đường dẫn ảnh/thư mục")
+    ap.add_argument("--n", type=int, default=10, help="số lượt đo")
+    ap.add_argument("--so-sanh", default=None, help="biển số lúc vào để tính Sim_BS")
+    ap.add_argument("--luu", default="ket_qua_anh", help="thư mục lưu ảnh kết quả")
+    a = ap.parse_args()
+
+    os.makedirs(a.luu, exist_ok=True)
+    nd = NhanDienBienSo()
+
+    cap, ds_anh = None, []
+    if a.source.isdigit():
+        cap = CameraNen(int(a.source))
+    elif os.path.isdir(a.source):
+        ds_anh = sorted(glob.glob(os.path.join(a.source, "*.jpg")) +
+                        glob.glob(os.path.join(a.source, "*.png")))[: a.n]
+    else:
+        ds_anh = [a.source]
+
+    tong = []
+    so_luot = a.n if cap is not None else len(ds_anh)
+    for i in range(so_luot):
+        s = time.perf_counter()
+        anh = cap.chup() if cap is not None else cv2.imread(ds_anh[i])
+        t_chup = (time.perf_counter() - s) * 1000
+        kq = nd.chay(anh)
+        kq["chup_anh_ms"] = t_chup
+        kq["tong_ms"] = (time.perf_counter() - s) * 1000
+        tong.append(kq["tong_ms"])
+
+        if kq["thay_bien"]:
+            dong = (f"[{i+1}] {kq['bien_so']:<11} thô={kq['chuoi_tho']:<11} "
+                    f"định dạng={'đúng' if kq['dung_dinh_dang'] else 'SAI'} "
+                    f"tin cậy biển={kq['tin_cay_bien']} ký tự={kq['tin_cay_ky_tu_tb']}")
+            if a.so_sanh:
+                dong += f" Sim_BS={sim_bs(kq['bien_so'], a.so_sanh.upper()):.3f}"
+        else:
+            dong = f"[{i+1}] KHÔNG THẤY BIỂN SỐ"
+        dong += (f" | chụp {kq['chup_anh_ms']:.0f} + biển {kq['phat_hien_bien_ms']:.0f}"
+                 f" + ký tự {kq.get('nhan_dang_ky_tu_ms', 0):.0f} + hậu kỳ {kq.get('hau_ky_ms', 0):.0f}"
+                 f" = {kq['tong_ms']:.0f} ms")
+        print(dong)
+        luu_anh(anh, kq, os.path.join(a.luu, f"kq_{i+1:03d}.jpg"))
+
+    if tong:
+        tong = np.array(tong)
+        print(f"\nTổng {len(tong)} lượt: trung bình {tong.mean():.0f} ms, "
+              f"P95 {np.percentile(tong, 95):.0f} ms, lớn nhất {tong.max():.0f} ms")
+    if cap is not None:
+        cap.dong()
+
+
+if __name__ == "__main__":
+    main()
