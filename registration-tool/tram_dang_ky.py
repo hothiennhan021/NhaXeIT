@@ -34,13 +34,15 @@ File JSON cũng có thể chọn trực tiếp ở mục "Vector khuôn mặt" t
 """
 import argparse
 import datetime as dt
-import glob
 import json
+import math
 import os
 import platform
+import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import cv2
@@ -91,7 +93,11 @@ def liet_ke_anh(nguon):
     ds = []
     for n in nguon:
         if os.path.isdir(n):
-            ds += sorted(f for f in glob.glob(os.path.join(n, "*")) if f.lower().endswith(DUOI_ANH))
+            ds += sorted(
+                os.path.join(n, ten_f)
+                for ten_f in os.listdir(n)
+                if os.path.isfile(os.path.join(n, ten_f)) and ten_f.lower().endswith(DUOI_ANH)
+            )
         elif os.path.isfile(n):
             ds.append(n)
         else:
@@ -128,15 +134,24 @@ def doc_env():
 # ============================================================ CHỤP ẢNH
 def chup(ten, chi_so_camera=0, km=None):
     """Chụp 20 ảnh theo 6 phase vào registration-tool/mat/<ten>/. Trả về thư mục ảnh."""
+    if (not ten.strip() or ten in (".", "..") or "/" in ten or "\\" in ten or "\0" in ten
+            or (os.name == "nt" and (":" in ten or ten.endswith((".", " "))))):
+        raise SystemExit("Tên thư mục ảnh không hợp lệ")
+    base_mat = os.path.abspath(os.path.join(THU_MUC_TOOL, "mat"))
+    thu_muc = os.path.abspath(os.path.join(base_mat, ten))
+    if (os.path.commonpath([base_mat, thu_muc]) != base_mat or thu_muc == base_mat
+            or os.path.normcase(os.path.dirname(os.path.realpath(thu_muc)))
+            != os.path.normcase(os.path.realpath(base_mat))):
+        raise SystemExit("Tên thư mục ảnh không hợp lệ")
     km = km or NhanDienKhuonMat()
-    thu_muc = os.path.join(THU_MUC_TOOL, "mat", ten)
-    os.makedirs(thu_muc, exist_ok=True)
     cap = mo_camera(chi_so_camera)
+    os.makedirs(thu_muc, exist_ok=True)
+    da_luu_tru_anh_cu = False
     cua_so = f"Tram dang ky - {ten}  (Space: chup | R: chup lai | Q: thoat)"
     cv2.namedWindow(cua_so, cv2.WINDOW_NORMAL)
 
     print(f"Chụp {len(DS_ANH)} ảnh cho '{ten}'. Không đeo khẩu trang, không dùng mũ fullface.")
-    i, phase_truoc, mat, dem = 0, None, [], 0
+    i, phase_truoc, mat, dem, loi_doc = 0, None, [], 0, 0
     thong_bao, han_thong_bao = "", 0.0
     while i < len(DS_ANH):
         phase, chuan_bi, tu_the = DS_ANH[i]
@@ -145,7 +160,13 @@ def chup(ten, chi_so_camera=0, km=None):
             phase_truoc = phase
         ok, khung = cap.read()
         if not ok:
+            loi_doc += 1
+            if loi_doc >= 100:
+                cap.release()
+                cv2.destroyAllWindows()
+                raise SystemExit("Mất tín hiệu camera")
             continue
+        loi_doc = 0
         dem += 1
         if dem % 3 == 0:                      # phát hiện mặt mỗi 3 khung cho mượt
             mat = km.app.get(khung)
@@ -178,6 +199,15 @@ def chup(ten, chi_so_camera=0, km=None):
             if len(mat_ngay) > 1:
                 print("   ! Có nhiều mặt trong khung, tool sẽ lấy mặt lớn nhất")
             ten_file = os.path.join(thu_muc, f"{i+1:02d}.jpg")
+            if i == 0 and not da_luu_tru_anh_cu:
+                anh_cu = liet_ke_anh([thu_muc])
+                if anh_cu:
+                    thu_muc_cu = os.path.join(thu_muc, f"_cu_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+                    os.makedirs(thu_muc_cu, exist_ok=True)
+                    for f in anh_cu:
+                        shutil.move(f, os.path.join(thu_muc_cu, os.path.basename(f)))
+                    print(f"Đã chuyển {len(anh_cu)} ảnh cũ sang {thu_muc_cu}")
+                da_luu_tru_anh_cu = True
             ghi_anh(ten_file, khung)
             print(f"   Đã chụp {os.path.basename(ten_file)}")
             thong_bao, han_thong_bao = f"Da chup {i+1:02d}.jpg", time.time() + 0.8
@@ -273,32 +303,67 @@ def luu_json(du_lieu, duong_dan):
     print(f"Đã lưu {len(du_lieu['face_embeddings'])} vector vào {duong_dan}")
 
 
+def _la_so_hop_le(x):
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        v = float(x)
+    except OverflowError:
+        return False
+    return math.isfinite(v) and abs(v) <= 3.4028234e38
+
+
 def doc_json(duong_dan):
     with open(duong_dan, encoding="utf-8") as f:
         d = json.load(f)
     vs = (d.get("face_embeddings") or d.get("embeddings")) if isinstance(d, dict) else d
-    if not vs or not all(isinstance(v, list) and len(v) == 512 for v in vs):
+    if not vs or not all(
+        isinstance(v, list)
+        and len(v) == 512
+        and all(_la_so_hop_le(x) for x in v)
+        for v in vs
+    ):
         raise SystemExit(f"{duong_dan}: không có vector 512 chiều hợp lệ")
     if isinstance(d, dict) and d.get("model") not in (None, GOI_MO_HINH):
         raise SystemExit(f"{duong_dan}: vector từ mô hình {d.get('model')}, cần {GOI_MO_HINH}")
+    if len(vs) > SO_VECTOR_TOI_DA:
+        print(f"  ! Cảnh báo: {duong_dan} có {len(vs)} vector, chỉ lấy {SO_VECTOR_TOI_DA} vector đầu.")
     return vs[:SO_VECTOR_TOI_DA]
 
 
 # ============================================================ GỌI SERVER
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Chặn redirect sang HTTP từ xa hoặc khác origin để không rò X-Admin-Key."""
+    def __init__(self, expected_origin):
+        super().__init__()
+        self._expected_origin = expected_origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlparse(urllib.parse.urljoin(req.full_url, newurl))
+        is_local = target.hostname in ("localhost", "127.0.0.1", "::1")
+        if (target.scheme != "https" and not is_local) or (target.scheme, target.netloc) != self._expected_origin:
+            raise urllib.error.URLError(f"Từ chối redirect không an toàn sang {target.scheme}://{target.netloc}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def goi_api(phuong_thuc, duong_dan, body=None):
     doc_env()
     server = os.getenv("SERVER_URL", "").rstrip("/")
     key = os.getenv("ADMIN_KEY", "")
     if not server or not key:
         raise SystemExit("Thiếu SERVER_URL hoặc ADMIN_KEY (đặt trong registration-tool/.env)")
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise SystemExit("SERVER_URL từ xa phải dùng HTTPS (chỉ cho phép HTTP với localhost/127.0.0.1)")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(server + duong_dan, data=data, method=phuong_thuc, headers={
         "Content-Type": "application/json",
         "X-Admin-Key": key,
         "User-Agent": "NhaXeIT-RegistrationTool/1.0",
     })
+    opener = urllib.request.build_opener(_SafeRedirectHandler((parsed.scheme, parsed.netloc)))
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with opener.open(req, timeout=30) as r:
             return json.loads(r.read().decode("utf-8") or "null")
     except urllib.error.HTTPError as e:
         try:
@@ -343,7 +408,7 @@ def lenh_tai_len(a):
 def lenh_dang_ky_moi(a):
     kq = goi_api("POST", "/api/register-parking", {
         "full_name": a.ho_ten, "apartment": a.can_ho, "phone": a.sdt,
-        "uid_rfid": a.the, "plate_number": a.bien_so, "vehicle_type": a.loai_xe,
+        "uid_rfid": a.the.strip().upper(), "plate_number": a.bien_so, "vehicle_type": a.loai_xe,
         "face_embeddings": doc_json(a.file),
     })
     print(f"{kq.get('message')} user_id={kq.get('user_id')}, đã lưu {kq.get('face_vectors_saved')} vector.")

@@ -133,7 +133,7 @@
         <input type="text" id="sdt" placeholder="SĐT">
         <input type="text" id="the" placeholder="UID thẻ RFID *">
         <input type="text" id="bienSo" placeholder="Biển số *">
-        <select id="loaiXe"><option>xe máy</option><option>ô tô</option><option>xe đạp</option></select>
+        <select id="loaiXe"><option>xe máy</option><option>ô tô</option><option>xe đạp điện</option></select>
         <button class="btn" onclick="dangKyMoi()">Đăng ký</button>
       </div>
     </div>
@@ -199,7 +199,7 @@ function xoaHet() { anh = []; ketQua = null; $("khungKetQua").classList.add("an"
 async function dsCamera() {
   const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
   const cu = $("dsCam").value;
-  $("dsCam").innerHTML = ds.map((d, i) => `<option value="${d.deviceId}">${d.label || "Camera " + i}</option>`).join("");
+  $("dsCam").innerHTML = ds.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || "Camera " + i)}</option>`).join("");
   if (cu) $("dsCam").value = cu;
 }
 async function batCam() {
@@ -212,6 +212,7 @@ async function batCam() {
     $("btnChup").disabled = false; $("btnLai").disabled = false;
     dsCamera();
     capNhatHuongDan();
+    document.activeElement?.blur?.();
   } catch (e) { alert("Không mở được camera: " + e.message); }
 }
 function soAnhCam() { return anh.filter(a => a.cam).length; }
@@ -234,13 +235,15 @@ function chup() {
   c.getContext("2d").drawImage(v, 0, 0);       // ảnh raw, KHÔNG lật gương (giống camera ở cổng)
   anh.push({ten: String(n + 1).padStart(2, "0") + ".jpg", data: c.toDataURL("image/jpeg", 0.95), cam: true});
   veLuoi(); capNhatHuongDan();
+  document.activeElement?.blur?.();
 }
 function chupLai() {
   for (let i = anh.length - 1; i >= 0; i--) if (anh[i].cam) { anh.splice(i, 1); break; }
   veLuoi(); capNhatHuongDan();
+  document.activeElement?.blur?.();
 }
 document.addEventListener("keydown", e => {
-  if (e.target.tagName === "INPUT" || $("khungCam").classList.contains("an")) return;
+  if (["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(e.target.tagName) || $("khungCam").classList.contains("an")) return;
   if (e.code === "Space") { e.preventDefault(); chup(); }
   if (e.key === "r" || e.key === "R") chupLai();
 });
@@ -248,7 +251,8 @@ document.addEventListener("keydown", e => {
 // ---------------------------------------------------------- Nhập ảnh từ máy
 const DUOI = /\.(jpe?g|png|bmp)$/i;
 async function themFile(files) {
-  const ds = [...files].filter(f => DUOI.test(f.name))
+  const ds = [...files].filter(f => DUOI.test(f.name) &&
+    !(f.webkitRelativePath || "").split("/").slice(1, -1).some(phan => phan.startsWith("_cu_")))
     .sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, undefined, {numeric: true}));
   if (!ds.length) { alert("Không có file ảnh JPG/PNG/BMP"); return; }
   for (const f of ds) {

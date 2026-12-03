@@ -15,10 +15,12 @@ Server chỉ nghe 127.0.0.1 nên máy khác trong mạng không truy cập đư�
 import argparse
 import base64
 import json
+import math
 import os
 import socket
 import sys
 import threading
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -103,10 +105,27 @@ def api_tinh(body):
     return {"du_lieu": du_lieu, "nhat_ky": "\n".join(nhat_ky).strip()}
 
 
+def _la_so_hop_le(x):
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        v = float(x)
+    except OverflowError:
+        return False
+    return math.isfinite(v) and abs(v) <= 3.4028234e38
+
+
 def _vector_tu_body(body):
     vs = body.get("face_embeddings") or []
-    if not vs or not all(isinstance(v, list) and len(v) == 512 for v in vs):
+    if not vs or not all(
+        isinstance(v, list)
+        and len(v) == 512
+        and all(_la_so_hop_le(x) for x in v)
+        for v in vs
+    ):
         raise LoiYeuCau(400, "Không có vector 512 chiều hợp lệ")
+    if len(vs) > tdk.SO_VECTOR_TOI_DA:
+        sys.stderr.write(f"[web] Cảnh báo: nhận {len(vs)} vector, chỉ giữ {tdk.SO_VECTOR_TOI_DA} vector đầu.\n")
     return vs[:tdk.SO_VECTOR_TOI_DA]
 
 
@@ -123,12 +142,14 @@ def api_tai_len(body):
 
 
 def api_dang_ky_moi(body):
+    if "uid_rfid" in body and not (isinstance(body["uid_rfid"], str) and body["uid_rfid"].strip()):
+        raise LoiYeuCau(400, "uid_rfid phải là chuỗi hợp lệ")
     thieu = [k for k in ("full_name", "apartment", "uid_rfid", "plate_number") if not body.get(k)]
     if thieu:
         raise LoiYeuCau(400, "Thiếu: " + ", ".join(thieu))
     return tdk.goi_api("POST", "/api/register-parking", {
         "full_name": body["full_name"], "apartment": body["apartment"], "phone": body.get("phone") or None,
-        "uid_rfid": body["uid_rfid"], "plate_number": body["plate_number"],
+        "uid_rfid": body["uid_rfid"].strip().upper(), "plate_number": body["plate_number"],
         "vehicle_type": body.get("vehicle_type") or "xe máy",
         "face_embeddings": _vector_tu_body(body),
     })
@@ -163,9 +184,22 @@ class XuLy(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
         return host in ("127.0.0.1", "localhost")
 
+    def _origin_hop_le(self):
+        """Chặn POST từ Origin ngoài máy cục bộ."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            host = urllib.parse.urlparse(origin).hostname
+        except ValueError:
+            return False
+        return host in ("127.0.0.1", "localhost")
+
     def _xu_ly(self, phuong_thuc):
         if not self._host_hop_le():
             return self._gui(403, {"detail": "Chỉ truy cập qua 127.0.0.1"})
+        if phuong_thuc == "POST" and not self._origin_hop_le():
+            return self._gui(403, {"detail": "Origin không hợp lệ"})
         duong = self.path.split("?")[0]
         if phuong_thuc == "GET" and duong in ("/", "/index.html"):
             with open(TRANG_HTML, "rb") as f:
@@ -179,9 +213,13 @@ class XuLy(BaseHTTPRequestHandler):
                 if "application/json" not in (self.headers.get("Content-Type") or ""):
                     raise LoiYeuCau(415, "Cần Content-Type: application/json")
                 do_dai = int(self.headers.get("Content-Length") or 0)
+                if do_dai < 0:
+                    raise LoiYeuCau(400, "Content-Length không hợp lệ")
                 if do_dai > GIOI_HAN_BODY:
                     raise LoiYeuCau(413, "Dữ liệu quá lớn")
                 body = json.loads(self.rfile.read(do_dai) or b"{}")
+                if not isinstance(body, dict):
+                    raise LoiYeuCau(400, "Body JSON phải là đối tượng (object)")
             self._gui(200, ham(body))
         except LoiYeuCau as e:
             self._gui(e.ma, {"detail": str(e)})

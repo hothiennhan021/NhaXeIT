@@ -106,3 +106,10 @@ CREATE TABLE IF NOT EXISTS scan_buffer (
     uid VARCHAR(50) NOT NULL,
     ts DOUBLE PRECISION NOT NULL
 );
+
+-- 9. Index cho các cột khóa ngoại trên đường truy vấn nóng
+CREATE INDEX IF NOT EXISTS idx_face_embeddings_user ON face_embeddings(user_id);
+CREATE INDEX IF NOT EXISTS idx_cards_user ON cards(user_id);
+CREATE INDEX IF NOT EXISTS idx_vehicles_card ON vehicles(card_id);
+CREATE INDEX IF NOT EXISTS idx_vehicles_user ON vehicles(user_id);
+CREATE INDEX IF NOT EXISTS idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
