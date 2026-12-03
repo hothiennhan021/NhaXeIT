@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trạm đăng ký khuôn mặt – Nhà xe IT</title>
+<style>
+  :root { --c: #1f6feb; --bg: #f5f7fb; --ok: #1a7f37; --err: #cf222e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Segoe UI", sans-serif; background: var(--bg); color: #1f2328; }
+  header { background: #0d1117; color: #fff; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; }
+  header small { opacity: .75; }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  section { background: #fff; border-radius: 10px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tabs button { flex: 1; padding: 10px; border: 2px solid var(--c); background: #fff; color: var(--c); border-radius: 8px; font-weight: 600; cursor: pointer; }
+  .tabs button.on { background: var(--c); color: #fff; }
+  button.btn { padding: 8px 14px; border: 0; border-radius: 6px; background: var(--c); color: #fff; cursor: pointer; font-weight: 600; }
+  button.btn.phu { background: #6e7781; }
+  button.btn:disabled { opacity: .5; cursor: not-allowed; }
+  .hang { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  input[type=text], input[type=number], select { padding: 7px 9px; border: 1px solid #d0d7de; border-radius: 6px; }
+  .cam { display: grid; grid-template-columns: 1fr 300px; gap: 12px; }
+  video { width: 100%; background: #000; border-radius: 8px; transform: scaleX(-1); }
+  .huong-dan { background: #fff8c5; border-radius: 8px; padding: 10px; }
+  .huong-dan b { font-size: 20px; display: block; margin: 6px 0; }
+  .luoi { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; margin-top: 10px; }
+  .luoi figure { margin: 0; position: relative; }
+  .luoi img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; border: 1px solid #d0d7de; }
+  .luoi figcaption { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .luoi .x { position: absolute; top: 2px; right: 2px; background: rgba(0,0,0,.6); color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+  .tha { border: 2px dashed #8c959f; border-radius: 10px; padding: 24px; text-align: center; color: #57606a; }
+  .tha.keo { border-color: var(--c); background: #ddf4ff; }
+  pre { background: #f6f8fa; padding: 10px; border-radius: 6px; white-space: pre-wrap; max-height: 260px; overflow: auto; font-size: 13px; }
+  .tb { padding: 8px 10px; border-radius: 6px; margin: 8px 0; }
+  .tb.ok { background: #dafbe1; color: var(--ok); }
+  .tb.err { background: #ffebe9; color: var(--err); white-space: pre-wrap; }
+  .an { display: none !important; }
+  label { font-size: 14px; }
+  @media (max-width: 800px) { .cam { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div><b>Trạm đăng ký khuôn mặt</b> <small>– ảnh chỉ xử lý trên máy này</small></div>
+  <small id="trangThai">Đang kiểm tra…</small>
+</header>
+<main>
+  <section>
+    <h2>1. Lấy ảnh khuôn mặt</h2>
+    <div class="hang">
+      <label>Tên (không dấu): <input type="text" id="ten" value="nhan" maxlength="50"></label>
+      <label>Số vector: <input type="number" id="soVector" value="5" min="1" max="5" style="width:60px"></label>
+    </div>
+    <div class="tabs">
+      <button id="tabCam" class="on" onclick="chonTab('cam')">📷 Ảnh raw từ webcam</button>
+      <button id="tabFile" onclick="chonTab('file')">📁 Nhập ảnh từ máy</button>
+    </div>
+
+    <div id="khungCam">
+      <div class="cam">
+        <video id="video" autoplay playsinline muted></video>
+        <div>
+          <div class="hang">
+            <select id="dsCam"></select>
+            <button class="btn" id="btnBatCam" onclick="batCam()">Bật camera</button>
+          </div>
+          <div class="huong-dan">
+            <div id="hdPhase">Phase –</div>
+            <b id="hdTuThe">Bật camera để bắt đầu</b>
+            <div id="hdChuanBi" style="font-size:13px"></div>
+            <div id="hdDem" style="margin-top:6px">0 / 20</div>
+          </div>
+          <div class="hang">
+            <button class="btn" id="btnChup" onclick="chup()" disabled>Chụp (Space)</button>
+            <button class="btn phu" id="btnLai" onclick="chupLai()" disabled>Chụp lại (R)</button>
+          </div>
+          <small>Không đeo khẩu trang, không dùng mũ fullface. Có thể dừng sớm và tính với số ảnh đã chụp.</small>
+        </div>
+      </div>
+    </div>
+
+    <div id="khungFile" class="an">
+      <div class="tha" id="vungTha">
+        Kéo-thả ảnh vào đây, hoặc
+        <div class="hang" style="justify-content:center">
+          <button class="btn" onclick="document.getElementById('chonFile').click()">Chọn file ảnh…</button>
+          <button class="btn phu" onclick="document.getElementById('chonThuMuc').click()">Chọn cả thư mục…</button>
+        </div>
+        <small>JPG / PNG / BMP – ảnh của <b>1 người</b>, nên sắp theo thứ tự thẳng → nghiêng → mũ → đèn yếu.</small>
+      </div>
+      <input type="file" id="chonFile" accept=".jpg,.jpeg,.png,.bmp,image/jpeg,image/png,image/bmp" multiple class="an">
+      <input type="file" id="chonThuMuc" webkitdirectory multiple class="an">
+    </div>
+
+    <div class="hang" style="margin-top:12px">
+      <b id="soAnh">0 ảnh</b>
+      <button class="btn phu" onclick="xoaHet()">Xóa hết ảnh</button>
+    </div>
+    <div class="luoi" id="luoi"></div>
+  </section>
+
+  <section>
+    <h2>2. Tính vector 512 chiều (trên máy này)</h2>
+    <div class="hang">
+      <button class="btn" id="btnTinh" onclick="tinh()" disabled>Tính vector</button>
+      <label><input type="checkbox" id="luuMay"> Lưu thêm vào <code>registration-tool/vector/&lt;tên&gt;.json</code></label>
+    </div>
+    <div id="tbTinh"></div>
+    <pre id="nhatKy" class="an"></pre>
+  </section>
+
+  <section id="khungKetQua" class="an">
+    <h2>3. Dùng kết quả</h2>
+    <div class="hang">
+      <button class="btn" onclick="taiJson()">⬇ Tải file JSON (offline)</button>
+      <small>→ chọn file này ở mục “Vector khuôn mặt” trên trang quản trị, hoặc gửi trực tiếp bên dưới.</small>
+    </div>
+    <div id="khungServer">
+      <h3 style="font-size:15px">Gửi cho cư dân đã có</h3>
+      <div class="hang">
+        <button class="btn phu" onclick="taiDs()">Tải danh sách cư dân</button>
+        <select id="dsCuDan"><option value="">– chọn cư dân –</option></select>
+        <label>hoặc user_id <input type="number" id="userId" style="width:80px"></label>
+        <label><input type="checkbox" id="thayThe" checked> Thay thế vector cũ</label>
+        <button class="btn" onclick="guiCuDan()">Gửi vector</button>
+      </div>
+      <h3 style="font-size:15px">Đăng ký giữ xe mới kèm vector</h3>
+      <div class="hang">
+        <input type="text" id="hoTen" placeholder="Họ tên *">
+        <input type="text" id="canHo" placeholder="Căn hộ *">
+        <input type="text" id="sdt" placeholder="SĐT">
+        <input type="text" id="the" placeholder="UID thẻ RFID *">
+        <input type="text" id="bienSo" placeholder="Biển số *">
+        <select id="loaiXe"><option>xe máy</option><option>ô tô</option><option>xe đạp</option></select>
+        <button class="btn" onclick="dangKyMoi()">Đăng ký</button>
+      </div>
+    </div>
+    <div id="tbServer"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let anh = [];            // {ten, data (dataURL JPEG/PNG)}
+let tuThe = [];          // danh sách 20 tư thế từ server
+let ketQua = null;
+let luong = null;
+
+async function goi(phuongThuc, duong, body) {
+  const r = await fetch(duong, {
+    method: phuongThuc,
+    headers: body ? {"Content-Type": "application/json"} : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await r.json().catch(() => ({detail: r.statusText}));
+  if (!r.ok) throw new Error(d.detail || ("Lỗi " + r.status));
+  return d;
+}
+function thongBao(id, loai, text) { $(id).innerHTML = ""; const d = document.createElement("div"); d.className = "tb " + loai; d.textContent = text; $(id).appendChild(d); }
+
+async function khoiDong() {
+  try {
+    const t = await goi("GET", "/api/trang-thai");
+    tuThe = t.phase;
+    $("trangThai").textContent = `${t.mo_hinh} · det ${t.det_size.join("×")} · ngưỡng ${t.nguong} · ` +
+      (t.co_server ? "server: " + t.server : "chưa cấu hình server (.env) – chỉ tải JSON offline");
+    if (!t.co_server) $("khungServer").classList.add("an");
+    capNhatHuongDan();
+  } catch (e) { $("trangThai").textContent = "Lỗi: " + e.message; }
+  if (navigator.mediaDevices?.enumerateDevices) dsCamera();
+}
+
+function chonTab(t) {
+  $("tabCam").classList.toggle("on", t === "cam");
+  $("tabFile").classList.toggle("on", t === "file");
+  $("khungCam").classList.toggle("an", t !== "cam");
+  $("khungFile").classList.toggle("an", t !== "file");
+}
+
+// ---------------------------------------------------------- Ảnh & lưới
+function veLuoi() {
+  const l = $("luoi"); l.innerHTML = "";
+  anh.forEach((a, i) => {
+    const f = document.createElement("figure");
+    const img = document.createElement("img"); img.src = a.data; img.title = a.ten;
+    const c = document.createElement("figcaption"); c.textContent = a.ten;
+    const x = document.createElement("button"); x.className = "x"; x.textContent = "✕";
+    x.onclick = () => { anh.splice(i, 1); veLuoi(); capNhatHuongDan(); };
+    f.append(img, x, c); l.appendChild(f);
+  });
+  $("soAnh").textContent = anh.length + " ảnh";
+  $("btnTinh").disabled = anh.length === 0;
+}
+function xoaHet() { anh = []; ketQua = null; $("khungKetQua").classList.add("an"); veLuoi(); capNhatHuongDan(); }
+
+// ---------------------------------------------------------- Webcam (ảnh raw)
+async function dsCamera() {
+  const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  const cu = $("dsCam").value;
+  $("dsCam").innerHTML = ds.map((d, i) => `<option value="${d.deviceId}">${d.label || "Camera " + i}</option>`).join("");
+  if (cu) $("dsCam").value = cu;
+}
+async function batCam() {
+  try {
+    if (luong) luong.getTracks().forEach(t => t.stop());
+    const id = $("dsCam").value;
+    luong = await navigator.mediaDevices.getUserMedia({
+      video: {deviceId: id ? {exact: id} : undefined, width: {ideal: 1280}, height: {ideal: 720}}, audio: false});
+    $("video").srcObject = luong;
+    $("btnChup").disabled = false; $("btnLai").disabled = false;
+    dsCamera();
+    capNhatHuongDan();
+  } catch (e) { alert("Không mở được camera: " + e.message); }
+}
+function soAnhCam() { return anh.filter(a => a.cam).length; }
+function capNhatHuongDan() {
+  const n = soAnhCam();
+  if (!tuThe.length) return;
+  $("hdDem").textContent = `${n} / ${tuThe.length}`;
+  if (n >= tuThe.length) { $("hdPhase").textContent = "Xong"; $("hdTuThe").textContent = "Đã đủ ảnh – bấm “Tính vector”"; $("hdChuanBi").textContent = "Nhớ BẬT LẠI ĐÈN cho người tiếp theo."; return; }
+  const t = tuThe[n];
+  $("hdPhase").textContent = "Phase " + t.phase;
+  $("hdTuThe").textContent = t.tu_the;
+  $("hdChuanBi").textContent = "Chuẩn bị: " + t.chuan_bi;
+}
+function chup() {
+  const v = $("video");
+  if (!luong || !v.videoWidth) return;
+  const n = soAnhCam();
+  if (tuThe.length && n >= tuThe.length && !confirm("Đã đủ 20 ảnh. Chụp thêm?")) return;
+  const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext("2d").drawImage(v, 0, 0);       // ảnh raw, KHÔNG lật gương (giống camera ở cổng)
+  anh.push({ten: String(n + 1).padStart(2, "0") + ".jpg", data: c.toDataURL("image/jpeg", 0.95), cam: true});
+  veLuoi(); capNhatHuongDan();
+}
+function chupLai() {
+  for (let i = anh.length - 1; i >= 0; i--) if (anh[i].cam) { anh.splice(i, 1); break; }
+  veLuoi(); capNhatHuongDan();
+}
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || $("khungCam").classList.contains("an")) return;
+  if (e.code === "Space") { e.preventDefault(); chup(); }
+  if (e.key === "r" || e.key === "R") chupLai();
+});
+
+// ---------------------------------------------------------- Nhập ảnh từ máy
+const DUOI = /\.(jpe?g|png|bmp)$/i;
+async function themFile(files) {
+  const ds = [...files].filter(f => DUOI.test(f.name))
+    .sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, undefined, {numeric: true}));
+  if (!ds.length) { alert("Không có file ảnh JPG/PNG/BMP"); return; }
+  for (const f of ds) {
+    const data = await new Promise((ok, loi) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = loi; r.readAsDataURL(f); });
+    anh.push({ten: f.name, data});
+  }
+  veLuoi();
+}
+$("chonFile").onchange = e => { themFile(e.target.files); e.target.value = ""; };
+$("chonThuMuc").onchange = e => { themFile(e.target.files); e.target.value = ""; };
+const vt = $("vungTha");
+vt.ondragover = e => { e.preventDefault(); vt.classList.add("keo"); };
+vt.ondragleave = () => vt.classList.remove("keo");
+vt.ondrop = e => { e.preventDefault(); vt.classList.remove("keo"); themFile(e.dataTransfer.files); };
+
+// ---------------------------------------------------------- Tính & gửi
+async function tinh() {
+  $("btnTinh").disabled = true; $("nhatKy").classList.add("an");
+  thongBao("tbTinh", "ok", `Đang tính vector cho ${anh.length} ảnh… (lần đầu phải nạp mô hình, chờ vài giây)`);
+  try {
+    const d = await goi("POST", "/api/tinh", {
+      ten: $("ten").value, so_vector: +$("soVector").value, luu_may: $("luuMay").checked,
+      anh: anh.map(a => ({ten: a.ten, data: a.data})),
+    });
+    ketQua = d.du_lieu;
+    thongBao("tbTinh", "ok", `Xong: ${ketQua.face_embeddings.length} vector × ${ketQua.dim} chiều từ ${ketQua.so_anh_dung}/${ketQua.tong_anh} ảnh.`);
+    $("nhatKy").textContent = d.nhat_ky; $("nhatKy").classList.remove("an");
+    $("khungKetQua").classList.remove("an");
+  } catch (e) {
+    ketQua = null; $("khungKetQua").classList.add("an");
+    thongBao("tbTinh", "err", e.message);
+  } finally { $("btnTinh").disabled = anh.length === 0; }
+}
+function taiJson() {
+  if (!ketQua) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(ketQua)], {type: "application/json"}));
+  const a = document.createElement("a"); a.href = url; a.download = (ketQua.nguoi || "vector") + ".json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function taiDs() {
+  try {
+    const ds = await goi("GET", "/api/residents");
+    $("dsCuDan").innerHTML = '<option value="">– chọn cư dân –</option>' + ds.map(r =>
+      `<option value="${r.user_id}">#${r.user_id} ${esc(r.full_name)} – ${esc(r.apartment)} (FaceID: ${r.face_count ?? "?"})</option>`).join("");
+    thongBao("tbServer", "ok", `Đã tải ${ds.length} cư dân.`);
+  } catch (e) { thongBao("tbServer", "err", e.message); }
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c])); }
+async function guiCuDan() {
+  const uid = +($("userId").value || $("dsCuDan").value);
+  if (!ketQua || !uid) return alert("Chọn cư dân hoặc nhập user_id");
+  if (!confirm(`Gửi ${ketQua.face_embeddings.length} vector cho user_id ${uid}?`)) return;
+  try {
+    const d = await goi("POST", "/api/tai-len", {user_id: uid, replace: $("thayThe").checked, face_embeddings: ketQua.face_embeddings});
+    thongBao("tbServer", "ok", `${d.message || "Đã gửi."} Đã lưu ${d.face_vectors_saved} vector, cư dân hiện có ${d.face_count} vector.`);
+  } catch (e) { thongBao("tbServer", "err", e.message); }
+}
+async function dangKyMoi() {
+  if (!ketQua) return;
+  try {
+    const d = await goi("POST", "/api/dang-ky-moi", {
+      full_name: $("hoTen").value.trim(), apartment: $("canHo").value.trim(), phone: $("sdt").value.trim(),
+      uid_rfid: $("the").value.trim(), plate_number: $("bienSo").value.trim(), vehicle_type: $("loaiXe").value,
+      face_embeddings: ketQua.face_embeddings,
+    });
+    thongBao("tbServer", "ok", `${d.message || "Đã đăng ký."} user_id=${d.user_id}, đã lưu ${d.face_vectors_saved} vector.`);
+  } catch (e) { thongBao("tbServer", "err", e.message); }
+}
+
+khoiDong(); veLuoi();
+</script>
+</body>
+</html>

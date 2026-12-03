@@ -201,30 +201,44 @@ def tinh_vector(nguon, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None):
     điều kiện (thẳng/nghiêng/mũ/đèn yếu). Server lấy độ giống CAO NHẤT trong các
     vector nên nhiều điều kiện giúp giảm từ chối nhầm.
     Ảnh lệch hẳn so với vector trung bình (< NGUONG) bị loại vì có thể chụp nhầm người."""
-    km = km or NhanDienKhuonMat()
     files = liet_ke_anh(nguon)
     if not files:
         raise SystemExit("Không có ảnh nào để tính vector")
+    try:
+        return tinh_vector_tu_anh(((f, doc_anh(f)) for f in files), so_vector, km, ten, ghi=print)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
-    vecs, dung = [], []
-    for f in files:
-        anh = doc_anh(f)
-        v = km.vector(anh) if anh is not None else None
+
+def tinh_vector_tu_anh(ds_anh, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None, ghi=print):
+    """Lõi của tinh_vector, dùng chung cho CLI và Web UI.
+    ds_anh: các cặp (tên ảnh, ảnh BGR hoặc None nếu đọc lỗi), theo thứ tự phase.
+    ghi: hàm nhận 1 dòng thông báo. Lỗi dữ liệu -> ValueError."""
+    km = km or NhanDienKhuonMat()
+    vecs, dung, tong = [], [], 0
+    for f, anh in ds_anh:
+        tong += 1
+        if anh is None:
+            ghi(f"  ! Không đọc được ảnh: {f}")
+            continue
+        v = km.vector(anh)
         if v is None:
-            print(f"  ! Không thấy mặt: {f}")
+            ghi(f"  ! Không thấy mặt: {f}")
             continue
         vecs.append(np.asarray(v, dtype=np.float32))
         dung.append(f)
+    if not tong:
+        raise ValueError("Không có ảnh nào để tính vector")
     if not vecs:
-        raise SystemExit("Không thấy mặt trong ảnh nào")
+        raise ValueError("Không thấy mặt trong ảnh nào")
 
     mau = chuan_hoa(np.mean(vecs, axis=0))
     giu = [(f, v) for f, v in zip(dung, vecs) if sim_km(v, mau) >= NGUONG]
     for f, v in zip(dung, vecs):
         if sim_km(v, mau) < NGUONG:
-            print(f"  ! Loại ảnh lệch (Sim_KM với mẫu = {sim_km(v, mau):.3f}): {f}")
+            ghi(f"  ! Loại ảnh lệch (Sim_KM với mẫu = {sim_km(v, mau):.3f}): {f}")
     if len(giu) < max(1, len(vecs) // 2):
-        raise SystemExit("Quá nhiều ảnh bị loại - có thể thư mục lẫn ảnh nhiều người, kiểm tra lại")
+        raise ValueError("Quá nhiều ảnh bị loại - có thể lẫn ảnh nhiều người, kiểm tra lại")
 
     vecs = [v for _, v in giu]
     mau = chuan_hoa(np.mean(vecs, axis=0))
@@ -233,11 +247,11 @@ def tinh_vector(nguon, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None):
     ket_qua = [chuan_hoa(np.mean([vecs[j] for j in g], axis=0)) for g in nhom]
 
     diem = [sim_km(v, mau) for v in vecs]
-    print(f"\nẢnh dùng được: {len(vecs)}/{len(files)}")
-    print(f"Sim_KM từng ảnh với vector trung bình: thấp nhất {min(diem):.3f}, trung bình {np.mean(diem):.3f}")
+    ghi(f"\nẢnh dùng được: {len(vecs)}/{tong}")
+    ghi(f"Sim_KM từng ảnh với vector trung bình: thấp nhất {min(diem):.3f}, trung bình {np.mean(diem):.3f}")
     for idx, (g, v) in enumerate(zip(nhom, ket_qua), 1):
-        print(f"  Vector {idx}: từ {len(g)} ảnh ({os.path.basename(giu[g[0]][0])}..{os.path.basename(giu[g[-1]][0])}),"
-              f" Sim_KM với mẫu {sim_km(v, mau):.3f}")
+        ghi(f"  Vector {idx}: từ {len(g)} ảnh ({os.path.basename(giu[g[0]][0])}..{os.path.basename(giu[g[-1]][0])}),"
+            f" Sim_KM với mẫu {sim_km(v, mau):.3f}")
 
     return {
         "model": GOI_MO_HINH,
@@ -246,7 +260,7 @@ def tinh_vector(nguon, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None):
         "threshold": NGUONG,
         "nguoi": ten,
         "so_anh_dung": len(vecs),
-        "tong_anh": len(files),
+        "tong_anh": tong,
         "tao_luc": dt.datetime.now().isoformat(timespec="seconds"),
         "face_embeddings": [[round(float(x), 7) for x in v] for v in ket_qua],
     }

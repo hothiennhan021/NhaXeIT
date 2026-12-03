@@ -14,9 +14,24 @@ copy .env.example .env                              # rồi sửa SERVER_URL, AD
 ```
 
 > `insightface` trên Windows cần **Microsoft C++ Build Tools** để build (hoặc cài wheel dựng sẵn).
+> Không có Build Tools: tải sdist `insightface-0.7.3.tar.gz`, trong `setup.py` bỏ 2 dòng import Cython và
+> đổi `ext_modules=cythonize(extensions)` thành `ext_modules=[]`, thêm file stub
+> `insightface/thirdparty/face3d/mesh/cython/mesh_core_cython.py` (phần này chỉ dùng để render mask 3D,
+> không ảnh hưởng phát hiện/nhận dạng), rồi `pip install wheel` và `pip install --no-build-isolation <thư mục>`.
 > Lần chạy đầu tool tự tải gói `buffalo_sc` (~15 MB) về `~/.insightface/models/`.
 
-## Quy trình
+## Web UI (không cần gõ lệnh)
+
+Nhấp đúp `chay.bat` (hoặc `python web_ui.py`) → trình duyệt tự mở `http://127.0.0.1:8765`
+(nếu cổng bị chương trình khác chiếm, tool tự chuyển sang 8766, 8767…). Server chỉ nghe `127.0.0.1`.
+
+1. **Lấy ảnh** – chọn một trong hai tab:
+   - **📷 Ảnh raw từ webcam**: bật camera, chụp 20 tư thế theo 6 phase (Space = chụp, R = chụp lại).
+   - **📁 Nhập ảnh từ máy**: chọn nhiều file JPG/PNG/BMP, chọn cả thư mục, hoặc kéo-thả.
+2. **Tính vector** – tối đa 5 vector 512 chiều, tính ngay trên laptop (cùng logic với lệnh `tinh`).
+3. **Dùng kết quả** – tải file JSON (offline) hoặc gửi thẳng lên server (cần `SERVER_URL`, `ADMIN_KEY` trong `.env`).
+
+## Quy trình (dòng lệnh)
 
 | Bước | Lệnh |
 |---|---|
