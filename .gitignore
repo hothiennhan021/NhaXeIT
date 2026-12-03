@@ -41,3 +41,6 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Registration tool: vector khuôn mặt là dữ liệu sinh trắc học, không commit
+registration-tool/vector/
