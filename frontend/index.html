@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hệ Thống Quản Lý Bãi Giữ Xe Thông Minh - Chung Cư IoT</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <style>
+        :root {
+            --primary-color: #3b82f6;
+            --sidebar-bg: #0f172a;
+            --sidebar-text: #cbd5e1;
+            --sidebar-active-bg: #1e3a5f;
+            --sidebar-hover-bg: #1e293b;
+        }
+        body {
+            font-family: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background-color: #f1f5f9;
+        }
+        /* Fix: đảm bảo font Be Vietnam Pro không ảnh hưởng tới icon */
+        .sidebar-icon {
+            font-style: normal;
+            font-size: 1rem;
+            line-height: 1;
+            flex-shrink: 0;
+        }
+        .sidebar {
+            width: 260px;
+            height: 100vh;
+            position: fixed;
+            background: var(--sidebar-bg);
+            color: var(--sidebar-text);
+            padding-top: 20px;
+            border-right: 1px solid #1e293b;
+        }
+        .sidebar .brand-title {
+            font-weight: 700;
+            font-size: 1.1rem;
+            color: #f8fafc;
+            letter-spacing: 0.5px;
+        }
+        .sidebar .brand-sub {
+            color: #64748b;
+            font-size: 0.8rem;
+        }
+        .sidebar .nav-link {
+            color: var(--sidebar-text);
+            padding: 11px 20px;
+            font-weight: 500;
+            font-size: 0.925rem;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            cursor: pointer;
+            border-left: 3px solid transparent;
+            transition: all 0.15s ease;
+            border-radius: 0;
+        }
+        .sidebar .nav-link:hover {
+            color: #f1f5f9;
+            background: var(--sidebar-hover-bg);
+            border-left-color: #475569;
+        }
+        .sidebar .nav-link.active {
+            color: #fff;
+            background: var(--sidebar-active-bg);
+            border-left-color: var(--primary-color);
+            font-weight: 600;
+        }
+        .content {
+            margin-left: 260px;
+            padding: 32px;
+        }
+        .stat-card {
+            border-radius: 12px;
+            box-shadow: 0 1px 6px rgba(0,0,0,0.07);
+            border: 1px solid #e2e8f0;
+            transition: transform 0.18s, box-shadow 0.18s;
+        }
+        .stat-card:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 4px 16px rgba(0,0,0,0.1);
+        }
+        .badge-allowed {
+            background-color: #10b981;
+            color: #fff;
+        }
+        .badge-denied {
+            background-color: #ef4444;
+            color: #fff;
+        }
+        .card-custom {
+            border-radius: 12px;
+            border: 1px solid #e2e8f0;
+            box-shadow: 0 1px 6px rgba(0,0,0,0.05);
+        }
+        .page-title {
+            font-size: 1.4rem;
+            font-weight: 700;
+            color: #0f172a;
+        }
+        .form-label {
+            font-weight: 500;
+            color: #374151;
+        }
+        .section-heading {
+            font-size: 0.85rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            color: #64748b;
+            padding: 8px 20px 4px;
+            margin-top: 8px;
+        }
+    </style>
+</head>
+<body>
+    <div class="sidebar">
+        <div class="px-4 mb-3">
+            <div class="d-flex align-items-center gap-2 mb-1">
+                <span style="font-size:1.3rem;">🅿️</span>
+                <span class="brand-title">PARKING AIOT</span>
+            </div>
+            <div class="brand-sub">Quản lý bãi xe chung cư</div>
+        </div>
+        <div class="section-heading">Menu</div>
+        <ul class="nav flex-column">
+            <li class="nav-item">
+                <a class="nav-link active" id="nav-dashboard" onclick="showTab('dashboard')">
+                    <span class="sidebar-icon">📊</span> Bảng điều khiển
+                </a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" id="nav-register" onclick="showTab('register')">
+                    <span class="sidebar-icon">📋</span> Đăng ký giữ xe mới
+                </a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" id="nav-residents" onclick="showTab('residents')">
+                    <span class="sidebar-icon">👥</span> Cư dân &amp; Xe thẻ
+                </a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" id="nav-logs" onclick="showTab('logs')">
+                    <span class="sidebar-icon">🕐</span> Lịch sử Vào / Ra
+                </a>
+            </li>
+        </ul>
+    </div>
+
+    <div class="content">
+        <!-- TAB 1: DASHBOARD -->
+        <div id="tab-dashboard">
+            <h4 class="page-title mb-4">Tổng Quan Bãi Xe Chung Cư</h4>
+            <div class="row g-3 mb-4">
+                <div class="col-md-3">
+                    <div class="card stat-card bg-white p-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <div>
+                                <small class="text-muted">Tổng Cư Dân</small>
+                                <h3 class="fw-bold mt-1 text-primary" id="stat-residents">0</h3>
+                            </div>
+                            <span style="font-size:2rem;opacity:0.4">👤</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card stat-card bg-white p-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <div>
+                                <small class="text-muted">Thẻ RFID Hoạt Động</small>
+                                <h3 class="fw-bold mt-1 text-success" id="stat-cards">0</h3>
+                            </div>
+                            <span style="font-size:2rem;opacity:0.4">💳</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card stat-card bg-white p-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <div>
+                                <small class="text-muted">Xe Đang Trong Bãi</small>
+                                <h3 class="fw-bold mt-1 text-warning" id="stat-inside">0</h3>
+                            </div>
+                            <span style="font-size:2rem;opacity:0.4">🏍️</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="card stat-card bg-white p-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <div>
+                                <small class="text-muted">Lượt Vào/Ra Hôm Nay</small>
+                                <h3 class="fw-bold mt-1 text-danger" id="stat-events">0</h3>
+                            </div>
+                            <span style="font-size:2rem;opacity:0.4">🔁</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card card-custom p-4 bg-white">
+                <h5 class="fw-bold mb-3">Lượt Xe Gần Đây</h5>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Thời gian</th>
+                                <th>Chiều</th>
+                                <th>Biển số đọc</th>
+                                <th>Khớp Biển (%)</th>
+                                <th>Khớp Mặt (%)</th>
+                                <th>Kết quả</th>
+                                <th>Lý do</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dashboard-recent-logs">
+                            <tr><td colspan="7" class="text-center text-muted">Chưa có dữ liệu</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 2: ĐĂNG KÝ GIỮ XE MỚI -->
+        <div id="tab-register" style="display: none;">
+            <h4 class="page-title mb-4">Đăng Ký Giữ Xe Cho Cư Dân Mới</h4>
+            <div class="row">
+                <div class="col-lg-8">
+                    <div class="card card-custom p-4 bg-white">
+                        <form id="form-register-parking" onsubmit="handleRegisterParking(event)">
+                            <h6 class="fw-bold text-primary mb-3">1. Thông tin Cư dân</h6>
+                            <div class="row g-3 mb-4">
+                                <div class="col-md-6">
+                                    <label class="form-label">Họ và tên <span class="text-danger">*</span></label>
+                                    <input type="text" class="form-control" id="reg-fullname" placeholder="VD: Nguyễn Văn Nam" required>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label">Căn hộ / Phòng <span class="text-danger">*</span></label>
+                                    <input type="text" class="form-control" id="reg-apartment" placeholder="VD: P.1204 - Tòa A" required>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label">Số điện thoại</label>
+                                    <input type="tel" class="form-control" id="reg-phone" placeholder="VD: 0912345678">
+                                </div>
+                            </div>
+
+                            <h6 class="fw-bold text-success mb-3">2. Thông tin Thẻ RFID &amp; Phương tiện</h6>
+                            <div class="row g-3 mb-4">
+                                <div class="col-md-6">
+                                    <label class="form-label">Mã UID Thẻ RFID <span class="text-danger">*</span></label>
+                                    <input type="text" class="form-control text-uppercase fw-bold" id="reg-uid" placeholder="Nhập mã UID thẻ, VD: 83A12BC4" required>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label">Biển số xe đăng ký <span class="text-danger">*</span></label>
+                                    <input type="text" class="form-control text-uppercase" id="reg-plate" placeholder="VD: 59P1-123.45" required>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label">Loại phương tiện</label>
+                                    <select class="form-select" id="reg-vehicletype">
+                                        <option value="xe máy">Xe máy</option>
+                                        <option value="ô tô">Ô tô</option>
+                                        <option value="xe đạp điện">Xe đạp điện</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <h6 class="fw-bold text-info mb-3">3. Vector khuôn mặt (tối đa 5 vector, mỗi vector 512 số)</h6>
+                            <div class="mb-4">
+                                <div class="mb-2">
+                                    <input type="file" class="form-control" id="reg-face-files" accept=".json,.txt,application/json" multiple onchange="addVectorsFromFiles(this)">
+                                    <small class="text-muted">Chọn file .json/.txt chứa vector do tool xuất ra.</small>
+                                </div>
+                                <textarea class="form-control" id="reg-face-text" rows="2" placeholder="Hoặc dán vector vào đây, ví dụ [0.01, -0.23, ...] (512 số)"></textarea>
+                                <button type="button" class="btn btn-outline-primary btn-sm mt-2" onclick="addVectorsFromText()">+ Thêm vector đã dán</button>
+                                <div id="face-preview-list" class="d-flex flex-wrap gap-2 mt-2"></div>
+                                <small id="face-count" class="text-muted">Đã có 0/5 vector khuôn mặt</small>
+                            </div>
+
+                            <button type="submit" class="btn btn-primary px-4 py-2" id="btn-submit-reg">
+                                ✓ Hoàn tất đăng ký giữ xe
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 3: RESIDENTS -->
+        <div id="tab-residents" style="display: none;">
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <h4 class="page-title">Danh Sách Cư Dân &amp; Xe Thẻ</h4>
+                <button class="btn btn-primary" onclick="showTab('register')">
+                    + Đăng Ký Thẻ Xe Mới
+                </button>
+            </div>
+            <div class="card card-custom p-4 bg-white">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Họ Tên</th>
+                                <th>Căn Hộ</th>
+                                <th>SĐT</th>
+                                <th>Mã Thẻ RFID</th>
+                                <th>Biển Số Xe</th>
+                                <th>Loại Xe</th>
+                                <th>Trạng Thái</th>
+                                <th class="text-center">Thao Tác</th>
+                            </tr>
+                        </thead>
+                        <tbody id="residents-table-body">
+                            <tr><td colspan="8" class="text-center text-muted">Đang tải...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 4: LOGS -->
+        <div id="tab-logs" style="display: none;">
+            <h4 class="page-title mb-4">Nhật Ký Xe Ra Vào</h4>
+            <div class="card card-custom p-4 bg-white">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Thời Gian</th>
+                                <th>Cổng</th>
+                                <th>Cư Dân</th>
+                                <th>Thẻ RFID</th>
+                                <th>Biển Số Đọc</th>
+                                <th>Khớp Biển</th>
+                                <th>Khớp Mặt</th>
+                                <th>Kết Quả</th>
+                                <th>Lý Do</th>
+                            </tr>
+                        </thead>
+                        <tbody id="logs-table-body">
+                            <tr><td colspan="9" class="text-center text-muted">Đang tải...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = "/api";
+
+        // Tiện ích hiển thị: thoát ký tự HTML và biển số luôn IN HOA
+        function escapeHtml(s) {
+            return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+        }
+        const fmtPlate = p => escapeHtml((p || "").toUpperCase());
+        let residentsCache = [];
+
+        // Gửi kèm ADMIN KEY cho mọi request (nhập 1 lần, lưu trong sessionStorage)
+        function getAdminKey() {
+            let k = sessionStorage.getItem("ADMIN_KEY");
+            if (!k) {
+                k = prompt("Nhập ADMIN KEY để vào hệ thống:") || "";
+                sessionStorage.setItem("ADMIN_KEY", k);
+            }
+            return k;
+        }
+        async function apiFetch(url, opts = {}) {
+            opts.headers = Object.assign({}, opts.headers, { "X-Admin-Key": getAdminKey() });
+            const res = await fetch(url, opts);
+            if (res.status === 401) {
+                sessionStorage.removeItem("ADMIN_KEY");
+                alert("Sai ADMIN KEY. Trang sẽ tải lại để nhập lại.");
+                location.reload();
+            }
+            return res;
+        }
+
+
+        function showTab(tab) {
+            document.querySelectorAll(".sidebar .nav-link").forEach(el => el.classList.remove("active"));
+
+            const navMap = {
+                'dashboard': 'nav-dashboard',
+                'register':  'nav-register',
+                'residents': 'nav-residents',
+                'logs':      'nav-logs'
+            };
+            if (navMap[tab]) document.getElementById(navMap[tab]).classList.add("active");
+
+            document.getElementById("tab-dashboard").style.display = tab === 'dashboard' ? 'block' : 'none';
+            document.getElementById("tab-register").style.display  = tab === 'register'  ? 'block' : 'none';
+            document.getElementById("tab-residents").style.display = tab === 'residents' ? 'block' : 'none';
+            document.getElementById("tab-logs").style.display      = tab === 'logs'      ? 'block' : 'none';
+
+            if (tab === 'dashboard') loadDashboard();
+            if (tab === 'residents') loadResidents();
+            if (tab === 'logs') loadLogs();
+        }
+
+        async function loadDashboard() {
+            try {
+                const res  = await apiFetch(`${API_BASE}/dashboard/stats`);
+                const data = await res.json();
+                document.getElementById("stat-residents").innerText = data.total_residents;
+                document.getElementById("stat-cards").innerText     = data.active_cards;
+                document.getElementById("stat-inside").innerText    = data.vehicles_inside;
+                document.getElementById("stat-events").innerText    = data.today_events;
+
+                const tbody = document.getElementById("dashboard-recent-logs");
+                if (!data.recent_logs || data.recent_logs.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">Chưa có lượt xe nào</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = data.recent_logs.map(log => `
+                    <tr>
+                        <td>${new Date(log.event_time).toLocaleString('vi-VN')}</td>
+                        <td><span class="badge ${log.direction === 'IN' ? 'bg-primary' : 'bg-secondary'}">${log.direction}</span></td>
+                        <td><strong>${fmtPlate(log.plate_read) || 'N/A'}</strong></td>
+                        <td>${log.sim_bs ? log.sim_bs + '%' : '-'}</td>
+                        <td>${log.sim_km ? log.sim_km + '%' : '-'}</td>
+                        <td><span class="badge ${log.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${log.result}</span></td>
+                        <td><small>${log.reason || ''}</small></td>
+                    </tr>
+                `).join('');
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        async function loadResidents() {
+            try {
+                const res  = await apiFetch(`${API_BASE}/residents`);
+                const list = await res.json();
+                const tbody = document.getElementById("residents-table-body");
+                if (list.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted">Chưa có cư dân nào đăng ký giữ xe.</td></tr>';
+                    return;
+                }
+                residentsCache = list;
+                tbody.innerHTML = list.map(r => `
+                    <tr>
+                        <td class="fw-bold">${escapeHtml(r.full_name)}</td>
+                        <td>${escapeHtml(r.apartment)}</td>
+                        <td>${escapeHtml(r.phone) || '-'}</td>
+                        <td><code>${escapeHtml(r.uid_rfid) || 'Chưa cấp'}</code></td>
+                        <td><span class="badge bg-dark" style="letter-spacing:.5px">${fmtPlate(r.plate_number) || 'Chưa ĐK'}</span></td>
+                        <td>${escapeHtml(r.vehicle_type) || '-'}</td>
+                        <td>
+                            ${r.is_inside
+                                ? '<span class="badge bg-warning text-dark">Đang trong bãi</span>'
+                                : '<span class="badge bg-light text-secondary border">Bên ngoài</span>'}
+                        </td>
+                        <td class="text-center">
+                            <button class="btn btn-outline-primary btn-sm me-1" onclick="editResident(${r.user_id})">
+                                ✎ Sửa
+                            </button>
+                            <button class="btn btn-outline-danger btn-sm" onclick="cancelRegistration(${r.user_id})">
+                                🗑 Hủy ĐK
+                            </button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        async function loadLogs() {
+            try {
+                const res  = await apiFetch(`${API_BASE}/logs`);
+                const logs = await res.json();
+                const tbody = document.getElementById("logs-table-body");
+                if (logs.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted">Chưa có nhật ký nào.</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = logs.map(l => `
+                    <tr>
+                        <td>${new Date(l.event_time).toLocaleString('vi-VN')}</td>
+                        <td>${l.gate_name || 'Cổng #' + l.gate_id}</td>
+                        <td><strong>${l.full_name || 'Khách/Chưa rõ'}</strong></td>
+                        <td><code>${l.uid_rfid || '-'}</code></td>
+                        <td>${fmtPlate(l.plate_read) || '-'}</td>
+                        <td>${l.sim_bs ? l.sim_bs + '%' : '-'}</td>
+                        <td>${l.sim_km ? l.sim_km + '%' : '-'}</td>
+                        <td><span class="badge ${l.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${l.result}</span></td>
+                        <td><small>${l.reason || ''}</small></td>
+                    </tr>
+                `).join('');
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        // ===== Vector khuôn mặt (do tool bên ngoài tạo, trang web chỉ nhận và gửi lên server) =====
+        const MAX_FACES = 5;
+        const FACE_DIM  = 512;
+        let faceVectors = [];   // mỗi phần tử là mảng 512 số
+
+        // Chấp nhận: [..512 số..] | [[..],[..]] | {"embedding":[..]} | {"embeddings":[[..],..]} | mỗi dòng một vector
+        function extractVectors(data) {
+            if (Array.isArray(data)) {
+                if (data.length && data.every(x => typeof x === "number")) return [data];
+                return data.flatMap(extractVectors);
+            }
+            if (data && typeof data === "object") {
+                for (const k of ["embeddings", "face_embeddings", "vectors", "embedding", "vector"]) {
+                    if (k in data) return extractVectors(data[k]);
+                }
+            }
+            return [];
+        }
+
+        function parseVectorText(text) {
+            text = (text || "").trim();
+            if (!text) return [];
+            try {
+                return extractVectors(JSON.parse(text));
+            } catch (_) {
+                // không phải JSON: coi mỗi dòng là một vector, các số cách nhau bởi dấu phẩy/khoảng trắng
+                return text.split(/\r?\n/).map(l => l.replace(/[\[\]]/g, "").split(/[\s,;]+/).filter(Boolean).map(Number))
+                           .filter(v => v.length);
+            }
+        }
+
+        function addVectors(vectors, sourceName) {
+            let added = 0;
+            for (const v of vectors) {
+                if (faceVectors.length >= MAX_FACES) {
+                    Swal.fire({ icon: 'warning', title: 'Đủ số lượng', text: `Chỉ được tối đa ${MAX_FACES} vector khuôn mặt!`, confirmButtonColor: '#3b82f6' });
+                    break;
+                }
+                if (v.length !== FACE_DIM || !v.every(Number.isFinite)) {
+                    Swal.fire({ icon: 'error', title: 'Vector không hợp lệ', text: `${sourceName}: vector phải có đúng ${FACE_DIM} số (đang có ${v.length}).`, confirmButtonColor: '#3b82f6' });
+                    break;
+                }
+                faceVectors.push(v);
+                added++;
+            }
+            renderFaceList();
+            return added;
+        }
+
+        function renderFaceList() {
+            document.getElementById("face-preview-list").innerHTML = faceVectors.map((v, i) => `
+                <span class="badge bg-info text-dark d-inline-flex align-items-center gap-2 py-2">
+                    Vector #${i + 1} (${v.length} chiều)
+                    <button type="button" class="btn-close btn-close-sm" style="font-size:.6rem" onclick="removeFace(${i})"></button>
+                </span>`).join('');
+            document.getElementById("face-count").textContent = `Đã có ${faceVectors.length}/${MAX_FACES} vector khuôn mặt`;
+        }
+
+        function removeFace(i) {
+            faceVectors.splice(i, 1);
+            renderFaceList();
+        }
+
+        async function addVectorsFromFiles(input) {
+            const files = Array.from(input.files || []);
+            input.value = "";
+            for (const file of files) {
+                const vectors = parseVectorText(await file.text());
+                if (!vectors.length) {
+                    Swal.fire({ icon: 'error', title: 'Không đọc được vector', text: `${file.name}: không tìm thấy vector nào.`, confirmButtonColor: '#3b82f6' });
+                    continue;
+                }
+                addVectors(vectors, file.name);
+            }
+        }
+
+        function addVectorsFromText() {
+            const box = document.getElementById("reg-face-text");
+            const vectors = parseVectorText(box.value);
+            if (!vectors.length) {
+                Swal.fire({ icon: 'error', title: 'Không đọc được vector', text: 'Hãy dán vector dạng JSON hoặc các số cách nhau bởi dấu phẩy.', confirmButtonColor: '#3b82f6' });
+                return;
+            }
+            if (addVectors(vectors, "Vector đã dán")) box.value = "";
+        }
+
+        async function handleRegisterParking(e) {
+            e.preventDefault();
+
+            const btn = document.getElementById("btn-submit-reg");
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Đang xử lý...';
+
+            const payload = {
+                full_name:       document.getElementById("reg-fullname").value.trim(),
+                apartment:       document.getElementById("reg-apartment").value.trim(),
+                phone:           document.getElementById("reg-phone").value.trim(),
+                uid_rfid:        document.getElementById("reg-uid").value.trim(),
+                plate_number:    document.getElementById("reg-plate").value.trim().toUpperCase(),
+                vehicle_type:    document.getElementById("reg-vehicletype").value,
+                face_embeddings: faceVectors
+            };
+
+            try {
+                const res  = await apiFetch(`${API_BASE}/register-parking`, {
+                    method:  'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body:    JSON.stringify(payload)
+                });
+                const data = await res.json();
+
+                if (!res.ok) {
+                    const detail = Array.isArray(data.detail) ? data.detail.map(d => d.msg).join('; ') : data.detail;
+                    Swal.fire({ icon: 'error', title: 'Đăng ký thất bại', text: detail || 'Không thể đăng ký!', confirmButtonColor: '#3b82f6' });
+                } else {
+                    Swal.fire({ icon: 'success', title: 'Thành công!', text: 'Đăng ký giữ xe thành công!', showConfirmButton: false, timer: 1500 });
+                    document.getElementById("form-register-parking").reset();
+                    faceVectors = [];
+                    renderFaceList();
+                    setTimeout(() => showTab('residents'), 1500);
+                }
+            } catch (err) {
+                Swal.fire({ icon: 'error', title: 'Lỗi kết nối', text: err.message, confirmButtonColor: '#3b82f6' });
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = '✓ Hoàn tất đăng ký giữ xe';
+            }
+        }
+
+        async function editResident(userId) {
+            const r = residentsCache.find(x => x.user_id === userId);
+            if (!r) return;
+            const types = ["xe máy", "ô tô", "xe đạp điện"];
+            if (r.vehicle_type && !types.includes(r.vehicle_type)) types.push(r.vehicle_type);
+            const typeOptions = types.map(t =>
+                `<option value="${escapeHtml(t)}" ${t === r.vehicle_type ? "selected" : ""}>${escapeHtml(t)}</option>`).join("");
+            const field = (id, label, value, extra = "") => `
+                <div class="text-start mb-2">
+                    <label class="form-label small fw-bold mb-1" for="${id}">${label}</label>
+                    <input id="${id}" class="form-control" value="${escapeHtml(value)}" ${extra}>
+                </div>`;
+
+            const result = await Swal.fire({
+                title: 'Chỉnh sửa thông tin cư dân',
+                html: `
+                    ${field("edit-fullname", "Họ và tên", r.full_name)}
+                    ${field("edit-apartment", "Căn hộ", r.apartment)}
+                    ${field("edit-phone", "Số điện thoại", r.phone || "")}
+                    ${field("edit-uid", "Mã thẻ RFID", r.uid_rfid || "")}
+                    ${field("edit-plate", "Biển số xe", (r.plate_number || "").toUpperCase(), 'style="text-transform:uppercase"')}
+                    <div class="text-start mb-2">
+                        <label class="form-label small fw-bold mb-1" for="edit-type">Loại xe</label>
+                        <select id="edit-type" class="form-select">${typeOptions}</select>
+                    </div>`,
+                focusConfirm: false,
+                showCancelButton: true,
+                confirmButtonText: 'Lưu thay đổi',
+                cancelButtonText: 'Hủy',
+                confirmButtonColor: '#3b82f6',
+                cancelButtonColor: '#64748b',
+                showLoaderOnConfirm: true,
+                allowOutsideClick: () => !Swal.isLoading(),
+                preConfirm: async () => {
+                    const payload = {
+                        full_name:    document.getElementById("edit-fullname").value.trim(),
+                        apartment:    document.getElementById("edit-apartment").value.trim(),
+                        phone:        document.getElementById("edit-phone").value.trim(),
+                        uid_rfid:     document.getElementById("edit-uid").value.trim(),
+                        plate_number: document.getElementById("edit-plate").value.trim().toUpperCase(),
+                        vehicle_type: document.getElementById("edit-type").value
+                    };
+                    if (!payload.full_name || !payload.apartment || !payload.uid_rfid || !payload.plate_number) {
+                        Swal.showValidationMessage("Họ tên, căn hộ, mã thẻ và biển số không được để trống!");
+                        return false;
+                    }
+                    try {
+                        const res = await apiFetch(`${API_BASE}/residents/${userId}`, {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                            const detail = Array.isArray(data.detail) ? data.detail.map(d => d.msg).join('; ') : data.detail;
+                            Swal.showValidationMessage(detail || "Không thể cập nhật!");
+                            return false;
+                        }
+                        return true;
+                    } catch (err) {
+                        Swal.showValidationMessage("Lỗi kết nối: " + err.message);
+                        return false;
+                    }
+                }
+            });
+
+            if (result.isConfirmed && result.value === true) {
+                Swal.fire({ icon: 'success', title: 'Đã cập nhật', showConfirmButton: false, timer: 1200 });
+                loadResidents();
+            }
+        }
+
+        async function cancelRegistration(userId) {
+            const fullName = (residentsCache.find(r => r.user_id === userId) || {}).full_name || '';
+            const confirm = await Swal.fire({
+                icon: 'warning',
+                title: 'Xác nhận hủy đăng ký?',
+                text: `Hủy đăng ký giữ xe và thu hồi thẻ của cư dân ${fullName}?`,
+                showCancelButton: true,
+                confirmButtonText: 'Hủy đăng ký',
+                cancelButtonText: 'Giữ lại',
+                confirmButtonColor: '#ef4444',
+                cancelButtonColor: '#64748b'
+            });
+            if (!confirm.isConfirmed) return;
+
+            try {
+                const res  = await apiFetch(`${API_BASE}/residents/${userId}`, { method: 'DELETE' });
+                const data = await res.json();
+                if (!res.ok) {
+                    Swal.fire({ icon: 'error', title: 'Lỗi', text: data.detail || 'Không thể hủy đăng ký!', confirmButtonColor: '#3b82f6' });
+                } else {
+                    Swal.fire({ icon: 'success', title: 'Đã hủy đăng ký', text: `Đã thu hồi thẻ xe của cư dân ${fullName}`, showConfirmButton: false, timer: 1200 });
+                    loadResidents();
+                    loadDashboard();
+                }
+            } catch (err) {
+                Swal.fire({ icon: 'error', title: 'Lỗi kết nối', text: err.message, confirmButtonColor: '#3b82f6' });
+            }
+        }
+
+        window.onload = loadDashboard;
+    </script>
+</body>
+</html>
