@@ -44,3 +44,20 @@ Thumbs.db
 
 # Registration tool: vector khuôn mặt là dữ liệu sinh trắc học, không commit
 registration-tool/vector/
+
+# ---- edge-pi (tram Raspberry Pi): du lieu sinh trac hoc, khoa thiet bi, mo hinh, nhat ky ----
+edge-pi/models/*/
+*.env
+!.env.example
+cu_dan.json
+the_rfid.json
+bai_xe*.json
+trong_bai_server.json
+vector_mau/
+anh_demo/
+anh_phat_lai/
+ft_log.db
+offline_queue.db
+ft_log_*.txt
+tong_ket_*.txt
+bao_cao_availability_*.md

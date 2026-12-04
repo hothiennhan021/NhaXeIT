@@ -53,6 +53,7 @@ class CameraNen:
         if not self.cap.isOpened():
             raise SystemExit("Không mở được camera. Kiểm tra: ls /dev/video*")
         self.co_khung, self.chay_tiep = False, True
+        self.luc_khung = 0.0                # lúc grab thành công gần nhất (giám sát camera treo/rút)
         self.khoa = threading.Lock()
         threading.Thread(target=self._doc, daemon=True).start()
         time.sleep(3)                       # đợi camera tự chỉnh sáng
@@ -65,6 +66,7 @@ class CameraNen:
                 ok = self.cap.grab()        # chờ khung mới, không giải mã
             if ok:
                 self.co_khung = True
+                self.luc_khung = time.time()
             else:
                 time.sleep(0.01)
 

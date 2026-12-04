@@ -1,0 +1,254 @@
+"""
+CỔNG EDGE GỬI LÊN SERVER (bản của nhóm, gộp từ edge_gateway).
+Bản có GIAO DIỆN của chế độ này: `DISPLAY=:0 python tram_gui.py --server` (dùng chung xu_ly_su_kien bên dưới).
+Chạy file này trực tiếp = bản không cửa sổ, in kết quả ra terminal.
+
+Luồng mỗi xe:
+  quẹt thẻ RFID → chụp webcam biển + webcam mặt (1 webcam: dùng chung 1 khung) → đọc biển số
+  → [lấy vector mặt nếu độ tin cậy biển < PLATE_CONF_MIN]
+  → POST /api/gate-events → server trả ALLOWED/DENIED → mở barrier / từ chối
+
+Khác bản gốc edge_gateway:
+  - Bỏ phần Combros (combros_client.py, combros_config.json, biến vehicles_inside).
+  - Dùng driver chung phan_cung.py thay cho drivers/ cũ: RST của RC522 đúng GPIO25
+    (bản cũ đặt BCM trước nên thư viện mfrc522 tự chọn nhầm GPIO15 = chân 10), có chống
+    quẹt lặp, không trả thẻ giả khi thiếu thư viện, servo dùng nguồn riêng theo config.py.
+  - Thông báo 2 dòng (in ra terminal; sau sẽ hiện trên tram_gui.py qua VNC – nhóm không dùng LCD).
+Giữ nguyên phần nhóm cập nhật 26/11: URL nha-xe-it.vercel.app, header X-API-Key từ biến môi trường
+DEVICE_API_KEY, giữ kết nối HTTPS (Session), timeout 10 s, gửi lại tối đa 3 lần cùng event_id,
+báo riêng lỗi 401 (sai key).
+
+Chạy:
+  echo 'DEVICE_API_KEY=<key backend đưa>' > thiet_bi.env && chmod 600 thiet_bi.env   # làm 1 lần
+  python main_edge.py              # hoặc có giao diện: DISPLAY=:0 python tram_gui.py --server
+
+Việc còn mở (bàn với backend trước khi gộp vào tram.py):
+  - Định dạng UID: phan_cung.py trả 4 byte = 8 ký tự hex in hoa (vd "3A5F2C1B").
+    Bản cũ (SimpleMFRC522) gửi 5 byte gồm cả byte kiểm tra → thẻ đã nhập trên web theo
+    bản cũ sẽ không khớp.
+  - PLATE_CONF_MIN đang so với độ tin cậy TÌM THẤY KHUNG biển (tin_cay_bien), không phải độ
+    đúng ký tự, và chưa xét dung_dinh_dang.
+  - Ngưỡng khuôn mặt ở server phải là 0,35 (cosine), không phải 80%.
+  - sim_bs / sim_km server trả về theo thang 0–100.
+"""
+import os
+import sys
+import time
+import uuid
+
+os.chdir(os.path.dirname(os.path.abspath(__file__)))   # để tìm được models/
+sys.path.insert(0, os.getcwd())
+
+import requests                                          # noqa: E402
+
+import config as cf                                      # noqa: E402
+import phan_cung as pc                                   # noqa: E402
+from nhan_dien_bien_so import NhanDienBienSo, CameraNen  # noqa: E402
+from tram import chon_cam_mat, ten_cam                   # noqa: E402
+from khuon_mat import NhanDienKhuonMat                   # noqa: E402
+
+# ─── Khoá thiết bị: đọc từ file thiet_bi.env (KHÔNG đưa lên git, .gitignore chặn *.env) ─
+# Nội dung file, mỗi dòng KEY=giá_trị, ví dụ:
+#   DEVICE_API_KEY=abc123...
+#   SERVER_URL=https://nha-xe-it.vercel.app
+# Biến môi trường đặt bằng `export` vẫn được ưu tiên hơn file.
+if os.path.exists("thiet_bi.env"):
+    for _dong in open("thiet_bi.env", encoding="utf-8"):
+        _dong = _dong.strip()
+        if _dong and not _dong.startswith("#") and "=" in _dong:
+            _k, _v = _dong.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
+# ─── Cấu hình ─────────────────────────────────────────────────────────────────
+_BASE_URL       = os.getenv("SERVER_URL", "https://nha-xe-it.vercel.app").rstrip("/")
+SERVER_URL      = _BASE_URL if _BASE_URL.endswith("/api/gate-events") else _BASE_URL + "/api/gate-events"
+DEVICE_API_KEY  = os.getenv("DEVICE_API_KEY", "")   # phải trùng DEVICE_API_KEY trên Vercel
+REQUEST_TIMEOUT = 10        # giây (Neon có thể mất vài giây khi "thức dậy")
+MAX_ATTEMPTS    = 3         # số lần gửi lại khi lỗi mạng (cùng event_id nên không bị ghi trùng)
+GATE_ID        = 1          # 1: làn vào, 2: làn ra (khớp bảng gates trên server)
+DIRECTION      = "IN"       # "IN" hoặc "OUT"
+CAMERA_PLATE   = cf.CAM_BIEN   # webcam biển số
+CAMERA_FACE    = cf.CAM_MAT    # webcam khuôn mặt; None hoặc không mở được → dùng chung webcam biển
+PLATE_CONF_MIN = 0.85       # dưới ngưỡng này → lấy thêm vector mặt
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def post_gate_event(session, payload, so_lan=None, timeout=None):
+    """Gửi sự kiện, thử lại khi lỗi mạng/timeout. Backend chống trùng theo event_id.
+    so_lan: số lần thử (mặc định MAX_ATTEMPTS). Trạm có dự phòng cục bộ dùng so_lan=1 để chuyển nhanh."""
+    last_exc = None
+    so_lan = so_lan or MAX_ATTEMPTS
+    timeout = timeout or REQUEST_TIMEOUT
+    for attempt in range(1, so_lan + 1):
+        try:
+            resp = session.post(SERVER_URL, json=payload, timeout=timeout)
+            if resp.status_code == 401:
+                raise PermissionError("Sai DEVICE_API_KEY (HTTP 401)")
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            last_exc = exc
+            print(f"[NET]   Lần {attempt}/{so_lan} lỗi mạng: {exc.__class__.__name__}")
+            if attempt < so_lan:
+                time.sleep(1)
+    raise last_exc
+
+
+def tao_session():
+    """Giữ kết nối HTTPS (keep-alive): chỉ bắt tay TCP+TLS lần đầu, các lần sau nhanh hơn."""
+    session = requests.Session()
+    session.headers.update({"X-API-Key": DEVICE_API_KEY})
+    if not DEVICE_API_KEY:
+        print("[WARN] Chưa có DEVICE_API_KEY (thiet_bi.env hoặc export) – server sẽ từ chối (401)")
+    return session
+
+
+def thu_thap(frame, frame_face, plate_model, face_model):
+    """Đọc biển số; độ tin cậy biển < PLATE_CONF_MIN thì lấy thêm vector mặt.
+    AI 1 (biển số) lỗi → coi như không thấy biển, AI 2 (khuôn mặt) làm thay (che giấu lỗi)."""
+    plate_number, plate_conf = "", 0.0
+    try:
+        kq = plate_model.chay(frame) if frame is not None else {}
+    except Exception as e:                                # noqa: BLE001
+        print(f"[PLATE] Lỗi mô hình biển số: {e} → chuyển sang khuôn mặt")
+        try:
+            import nhat_ky_loi as nk
+            nk.ghi("ai_bien_so", "MASKED_FAULT", f"lỗi mô hình: {e} → dùng khuôn mặt")
+            nk.da_sua("ai_bien_so", "lượt sau chạy lại bình thường")
+        except Exception:                                 # noqa: BLE001
+            pass
+        kq = {}
+    if kq.get("thay_bien"):
+        plate_number = kq["bien_so"]
+        plate_conf = kq["tin_cay_bien"]
+        print(f"[PLATE] '{plate_number}'  conf={plate_conf * 100:.1f}%  "
+              f"({kq.get('phat_hien_bien_ms', 0):.0f}+{kq.get('nhan_dang_ky_tu_ms', 0):.0f} ms)")
+    else:
+        print("[PLATE] Không thấy biển")
+
+    face_vec = None
+    if plate_conf < PLATE_CONF_MIN and frame_face is not None:
+        print(f"[FACE]  conf={plate_conf * 100:.1f}% < {PLATE_CONF_MIN * 100:.0f}% → lấy vector mặt...")
+        face_vec = face_model.vector(frame_face)
+        if face_vec is not None:
+            print(f"[FACE]  Vector {len(face_vec)} chiều  {face_model.thoi_gian_ms:.0f} ms")
+        else:
+            print("[FACE]  Không thấy mặt")
+    return {"plate": plate_number, "plate_conf": plate_conf, "face_vec": face_vec}
+
+
+def tao_payload(uid_rfid, direction, gate_id, tt):
+    return {
+        "event_id": f"EVT-{gate_id}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
+        "gate_id": gate_id,
+        "uid_rfid": uid_rfid,
+        "direction": direction,
+        "plate_read": tt["plate"] or None,
+        "face_embedding": tt["face_vec"].tolist() if tt["face_vec"] is not None else None,
+    }
+
+
+def gui_su_kien(session, payload, so_lan=None, timeout=None):
+    data = post_gate_event(session, payload, so_lan, timeout)
+    data.setdefault("result", "DENIED")
+    data.setdefault("reason", "")
+    print(f"[SERVER] {data['result']} | {data['reason']}")
+    print(f"[SERVER] sim_plate={float(data.get('sim_bs', 0)):.1f}%  "
+          f"sim_face={float(data.get('sim_km', 0)):.1f}%  "
+          f"user='{data.get('user', '?')}'  apt='{data.get('apartment', '?')}'")
+    return data
+
+
+def xu_ly_su_kien(session, uid_rfid, direction, gate_id, frame, frame_face, plate_model, face_model):
+    """1 lượt quẹt thẻ: thu thập biển/mặt → POST → trả JSON của server (dùng cho main_edge.py).
+    Lỗi: PermissionError (sai key), requests.exceptions.RequestException (mạng/server)."""
+    tt = thu_thap(frame, frame_face, plate_model, face_model)
+    data = gui_su_kien(session, tao_payload(uid_rfid, direction, gate_id, tt))
+    data["_plate"] = tt["plate"]
+    return data
+
+
+def run_gate():
+    session = tao_session()
+    tb = pc.tao_bang_thong_bao()
+    tb.hien("NHÀ XE IT", "Đang khởi động...")
+    barrier = pc.tao_barrier()            # đóng ngay khi khởi tạo
+    reader = pc.tao_dau_doc()             # không có RC522 → gõ UID ở bàn phím
+
+    print("[INIT] Tải mô hình biển số (YOLO NCNN)...")
+    plate_model = NhanDienBienSo()
+    print("[INIT] Tải mô hình khuôn mặt (InsightFace buffalo_sc)...")
+    face_model = NhanDienKhuonMat()
+    cam_face = chon_cam_mat(CAMERA_PLATE, CAMERA_FACE)
+    print(f"[INIT] Mở camera biển số {ten_cam(CAMERA_PLATE)}...")
+    camera = CameraNen(CAMERA_PLATE)
+    if cam_face is not None:
+        print(f"[INIT] Mở camera khuôn mặt {ten_cam(cam_face)}...")
+        camera_face = CameraNen(cam_face)
+    else:
+        print("[INIT] 1 camera: biển số và khuôn mặt dùng chung khung hình")
+        camera_face = None
+
+    print("=" * 60)
+    print(f"[READY] Cổng #{GATE_ID}  Chiều={DIRECTION}")
+    print(f"[READY] Server : {SERVER_URL}")
+    print(f"[READY] RFID: {reader.ten} | Barrier: {barrier.ten}")
+    print("=" * 60)
+    tb.hien("NHÀ XE IT", "MỜI QUẸT THẺ")
+
+    try:
+        while True:
+            # ── 1. Chờ quẹt thẻ ───────────────────────────────────────────
+            uid_rfid = reader.doc(0.1)
+            if not uid_rfid:
+                continue
+            if uid_rfid.lower() == "q":
+                break
+            print(f"\n[RFID]  Thẻ: {uid_rfid}")
+            tb.hien("ĐANG XỬ LÝ...", "Xe vào" if DIRECTION == "IN" else "Xe ra")
+            t0 = time.perf_counter()
+
+            # ── 2. Chụp khung hình (1 webcam: dùng chung cho biển và mặt) ──
+            # 2 camera: chụp cả 2 ngay lúc quẹt thẻ (chụp chỉ giải mã 1 khung, ~10-20 ms)
+            frame = camera.chup()
+            frame_face = camera_face.chup() if camera_face else frame
+
+            try:
+                data = xu_ly_su_kien(session, uid_rfid, DIRECTION, GATE_ID, frame, frame_face,
+                                     plate_model, face_model)
+                result, reason = data["result"], data["reason"]
+
+                # ── 6. Barrier + thông báo─────────────────────────────────
+                if result == "ALLOWED":
+                    barrier.mo()                 # tự đóng sau cf.BARRIER_MO_GIAY
+                    tb.hien("CHO VÀO" if DIRECTION == "IN" else "CHO RA", str(data.get("user", "")))
+                else:
+                    tb.hien("TỪ CHỐI", reason)
+                print(f"[GATE]  quẹt thẻ → kết quả: {(time.perf_counter() - t0) * 1000:.0f} ms")
+            except PermissionError as exc:
+                print(f"[ERROR] {exc}")
+                tb.hien("LỖI HỆ THỐNG", "Sai khoá thiết bị")
+            except requests.exceptions.RequestException as exc:
+                print(f"[ERROR] Không gọi được server: {SERVER_URL} ({exc.__class__.__name__})")
+                tb.hien("LỖI KẾT NỐI", "Thử lại sau")
+            except Exception as exc:
+                print(f"[ERROR] {exc}")
+                barrier.dong()
+                tb.hien("LỖI HỆ THỐNG", "Quẹt lại thẻ")
+
+            time.sleep(cf.THONG_BAO_GIU_GIAY)
+            tb.hien("NHÀ XE IT", "MỜI QUẸT THẺ")
+
+    except KeyboardInterrupt:
+        print("\n[STOP] Dừng cổng edge...")
+    finally:
+        camera.dong()
+        if camera_face:
+            camera_face.dong()
+        barrier.tat()
+        tb.hien("NHÀ XE IT", "Tạm ngừng")
+        reader.dong()
+
+
+if __name__ == "__main__":
+    run_gate()

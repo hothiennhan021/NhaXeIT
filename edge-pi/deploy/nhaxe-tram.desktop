@@ -1,0 +1,9 @@
+# Tự mở màn hình trạm khi Pi vào desktop (xem qua VNC), có tự khởi động lại khi trạm chết.
+#   mkdir -p ~/.config/autostart && cp deploy/nhaxe-tram.desktop ~/.config/autostart/
+# Gỡ: rm ~/.config/autostart/nhaxe-tram.desktop
+[Desktop Entry]
+Type=Application
+Name=Tram Nha xe IT
+Exec=lxterminal --title="Tram Nha xe IT - log" -e bash -c "/home/piregface/nhaxe_it/deploy/chay_tram.sh --server --toan-man-hinh; read -p 'Tram da dung. Enter de dong.'"
+Terminal=false
+X-GNOME-Autostart-enabled=true

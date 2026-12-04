@@ -1,0 +1,5 @@
+# Đã có trong nhaxe_env (cài từ bước test trước): ultralytics, ncnn, insightface, onnxruntime,
+# opencv, numpy, torch (bản CPU). Có sẵn trong hệ thống: gpiozero, lgpio, spidev, RPi.GPIO, tkinter.
+# Chỉ cần cài thêm (KHÔNG ghim phiên bản numpy/opencv: sẽ phá nhaxe_env trên Python 3.13):
+mfrc522
+requests        # main_edge.py (gửi sự kiện lên server)
