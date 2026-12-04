@@ -51,8 +51,8 @@ So sánh độ trễ: `ALPR_PRIMARY` vs `FACE_BACKUP` (chậm hơn vì phải l�
 
 ## Lưu ý riêng giai đoạn B
 
-1. Lượt che biển (L1) đi qua server với ngưỡng mặt **80 %** → có thể bị từ chối dù đúng người. Vẫn là lượt
-   "phục vụ được" (server đã quyết định), nhưng nếu tỉ lệ từ chối cao thì ghi vào báo cáo như một phát hiện
-   và đề nghị backend hạ ngưỡng về 35 % (theo số đo thực tế).
+1. Lượt che biển (L1) đi qua server với ngưỡng mặt **35 %** (cosine 0,35, khớp trạm) → chủ xe nhìn camera mặt thì
+   được cho qua (`FACE_BACKUP`). Trạm luôn gửi kèm vector mặt khi biển sai định dạng/bị che/lệch biển đăng ký,
+   nếu đoán nhầm thì tự lấy mặt gửi lại 1 lần. Nếu tỉ lệ từ chối đúng người vẫn cao thì ghi vào báo cáo (ánh sáng, góc mặt).
 2. Nếu biển giấy/màn hình đọc sai nhiều (log không ra `ALPR_PRIMARY`), dừng lại chỉnh khoảng cách/ánh sáng trước
    khi đếm – lượt đọc sai vẫn được server chuyển sang mặt nên không làm sai Availability, nhưng làm lệch cơ cấu 70/20/10.

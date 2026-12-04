@@ -12,6 +12,7 @@ import argparse
 import csv
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 
 import _goc  # noqa: F401
@@ -26,10 +27,10 @@ ap.add_argument("--n", type=int, default=30)
 a = ap.parse_args()
 
 if a.lenh == "xem":
-    c = sqlite3.connect(nk.FILE_DB)
     try:
-        dong = c.execute("SELECT thoi_gian, phien_id, loai, thanh_phan, mo_ta FROM su_kien "
-                         "ORDER BY id DESC LIMIT ?", (a.n,)).fetchall()
+        with closing(sqlite3.connect(nk.FILE_DB)) as c:
+            dong = c.execute("SELECT thoi_gian, phien_id, loai, thanh_phan, mo_ta FROM su_kien "
+                             "ORDER BY id DESC LIMIT ?", (a.n,)).fetchall()
     except sqlite3.OperationalError:
         dong = []
     for tg, ph, loai, tp, mt in reversed(dong):

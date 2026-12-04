@@ -100,6 +100,7 @@ scp "piregface@CrZuy7007.local:~/nhaxe_it/{ft_log.db,do_tre.csv,bao_cao_availabi
 - Availability theo thời gian và theo lượt **đặt cạnh nhau** – theo lượt lấy từ giai đoạn B.
 - Mô hình nối tiếp: 1 thành phần FAILURE = cả trạm ngừng; MASKED_FAULT có TTR = 0.
 - Thời điểm lỗi camera lấy theo khung hình cuối cùng (trễ phát hiện ≤ 2 s); mất mạng phát hiện ≤ ~9 s
-  (ping 5 s + timeout 4 s) hoặc ngay khi 1 lượt gọi server thất bại (≤ 5 s).
-- Lượt mất mạng: kết quả cục bộ có thể khác server (server ngưỡng mặt 80 %, cục bộ 0,35) → các lượt
-  `INFO dong_bo … lệch kết quả` là dữ liệu cho bước 7 (hậu kiểm) của bài giảng.
+  (ping 5 s + timeout 4 s) hoặc ngay khi 1 lượt gọi server thất bại (≤ 5 s: kết nối 2 s + đọc 3 s).
+- Lượt mất mạng: server và cục bộ cùng ngưỡng mặt 0,35 (server `FACE_THRESHOLD = 35`), nhưng dữ liệu khác nhau
+  (vector mẫu trên web ↔ `vector_mau/` trên Pi) → các lượt `INFO dong_bo … lệch kết quả` là dữ liệu cho bước 7
+  (hậu kiểm) của bài giảng. Lượt server trả lỗi cố định khi gửi bù được ghi `INFO dong_bo … bỏ khỏi hàng đợi`.

@@ -42,7 +42,8 @@ def sim_km(v1, v2):
     độ dài 1 nên chỉ cần tích vô hướng. Trả về -1.0 nếu thiếu vector."""
     if v1 is None or v2 is None:
         return -1.0
-    return float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2)))
+    mau_so = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+    return float(np.dot(v1, v2) / mau_so) if mau_so > 0 else -1.0
 
 
 class NhanDienKhuonMat:
@@ -72,7 +73,8 @@ class NhanDienKhuonMat:
         if not ds:
             return None, 0
         tb = np.mean(ds, axis=0)
-        return tb / np.linalg.norm(tb), len(ds)
+        do_dai = float(np.linalg.norm(tb))
+        return (tb / do_dai, len(ds)) if do_dai > 0 else (None, 0)
 
 
 # ============================================================ CHỌN NGƯỠNG

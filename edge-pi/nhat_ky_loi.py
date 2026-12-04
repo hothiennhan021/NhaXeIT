@@ -25,7 +25,7 @@ import time
 from datetime import datetime
 
 FILE_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ft_log.db")
-_khoa = threading.Lock()
+_khoa = threading.RLock()
 
 SQL_TAO = """
 CREATE TABLE IF NOT EXISTS phien (
@@ -84,7 +84,7 @@ def trang_thai_mo(thanh_phan):
     """Loại sự kiện đang 'mở' của thành phần: 'FAILURE' / 'MASKED_FAULT' / None (đang bình thường).
     Đọc từ CSDL nên đúng cả sau khi tiến trình khởi động lại."""
     try:
-        with _ket_noi() as c:
+        with _khoa, _ket_noi() as c:
             r = c.execute("SELECT loai FROM su_kien WHERE thanh_phan=? AND loai IN "
                           "('MASKED_FAULT','FAILURE','FIXED') ORDER BY id DESC LIMIT 1", (thanh_phan,)).fetchone()
         return r[0] if r and r[0] != "FIXED" else None
@@ -94,52 +94,64 @@ def trang_thai_mo(thanh_phan):
 
 def loi(thanh_phan, mo_ta="", ts=None):
     """FAILURE – chỉ ghi 1 lần cho tới khi FIXED (tránh ghi lặp mỗi vòng kiểm tra)."""
-    if trang_thai_mo(thanh_phan) != "FAILURE":
-        ghi(thanh_phan, "FAILURE", mo_ta, ts=ts)
+    with _khoa:
+        if trang_thai_mo(thanh_phan) != "FAILURE":
+            ghi(thanh_phan, "FAILURE", mo_ta, ts=ts)
 
 
 def che(thanh_phan, mo_ta="", ts=None):
     """MASKED_FAULT – lỗi đã được che giấu. Nếu đang FAILURE thì giữ FAILURE."""
-    if trang_thai_mo(thanh_phan) is None:
-        ghi(thanh_phan, "MASKED_FAULT", mo_ta, ts=ts)
+    with _khoa:
+        if trang_thai_mo(thanh_phan) is None:
+            ghi(thanh_phan, "MASKED_FAULT", mo_ta, ts=ts)
 
 
 def da_sua(thanh_phan, mo_ta=""):
     """FIXED – chỉ ghi khi thành phần đang có lỗi mở. Trả về thời gian lỗi (giây) hoặc None."""
-    if trang_thai_mo(thanh_phan) is None:
-        return None
-    try:
-        with _ket_noi() as c:
-            r = c.execute("SELECT ts FROM su_kien WHERE thanh_phan=? AND loai IN ('MASKED_FAULT','FAILURE') "
-                          "ORDER BY id DESC LIMIT 1", (thanh_phan,)).fetchone()
-        giay = time.time() - r[0] if r else None
-    except Exception:                                        # noqa: BLE001
-        giay = None
-    ghi(thanh_phan, "FIXED", mo_ta + (f" (sau {giay:.1f} s)" if giay is not None else ""),
-        ms=giay * 1000 if giay is not None else None)
-    return giay
+    with _khoa:
+        if trang_thai_mo(thanh_phan) is None:
+            return None
+        try:
+            with _ket_noi() as c:
+                r = c.execute("SELECT ts FROM su_kien WHERE thanh_phan=? AND loai IN ('MASKED_FAULT','FAILURE') "
+                              "ORDER BY id DESC LIMIT 1", (thanh_phan,)).fetchone()
+            giay = max(0.0, time.time() - r[0]) if r else None
+        except Exception:                                    # noqa: BLE001
+            giay = None
+        ghi(thanh_phan, "FIXED", mo_ta + (f" (sau {giay:.1f} s)" if giay is not None else ""),
+            ms=giay * 1000 if giay is not None else None)
+        return giay
 
 
 def mo_phien(ghi_chu=""):
-    """Mở phiên nếu chưa có phiên nào đang mở. Trả về id phiên."""
-    with _khoa, _ket_noi() as c:
-        pid = _phien_dang_mo(c)
-        if pid is None:
-            pid = c.execute("INSERT INTO phien (bat_dau, ghi_chu) VALUES (?,?)", (time.time(), ghi_chu)).lastrowid
-            moi = True
-        else:
-            moi = False
-    if moi:
-        ghi("he_thong", "INFO", f"Bắt đầu phiên #{pid} {ghi_chu}".strip())
-    return pid
+    """Mở phiên nếu chưa có phiên nào đang mở. Trả về id phiên (hoặc None nếu lỗi đĩa)."""
+    try:
+        with _khoa, _ket_noi() as c:
+            pid = _phien_dang_mo(c)
+            if pid is None:
+                pid = c.execute("INSERT INTO phien (bat_dau, ghi_chu) VALUES (?,?)", (time.time(), ghi_chu)).lastrowid
+                moi = True
+            else:
+                moi = False
+        if moi:
+            ghi("he_thong", "INFO", f"Bắt đầu phiên #{pid} {ghi_chu}".strip())
+        return pid
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[FT] (không mở được phiên nhật ký lỗi: {e})", flush=True)
+        return None
 
 
 def dong_phien(ghi_chu="tắt trạm bình thường"):
-    with _khoa, _ket_noi() as c:
-        pid = _phien_dang_mo(c)
-    if pid is None:
+    try:
+        with _khoa, _ket_noi() as c:
+            r = c.execute("SELECT id, bat_dau FROM phien WHERE ket_thuc IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+        if not r:
+            return None
+        pid, bat_dau = r
+        ghi("he_thong", "INFO", f"Kết thúc phiên #{pid}: {ghi_chu}")
+        with _khoa, _ket_noi() as c:
+            c.execute("UPDATE phien SET ket_thuc=? WHERE id=?", (max(bat_dau, time.time()), pid))
+        return pid
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[FT] (không đóng được phiên nhật ký lỗi: {e})", flush=True)
         return None
-    ghi("he_thong", "INFO", f"Kết thúc phiên #{pid}: {ghi_chu}")
-    with _khoa, _ket_noi() as c:
-        c.execute("UPDATE phien SET ket_thuc=? WHERE id=?", (time.time(), pid))
-    return pid

@@ -16,11 +16,21 @@ a = ap.parse_args()
 
 
 def doc(f):
-    return list(csv.DictReader(open(f, encoding="utf-8"))) if os.path.exists(f) else []
+    if not os.path.exists(f):
+        return []
+    with open(f, encoding="utf-8") as fp:
+        return [d for d in csv.DictReader(fp) if d.get("ket_qua")]
+
+
+def _so_ms(d):
+    try:
+        return float(d.get("ms_quet_den_barrier"))
+    except (TypeError, ValueError):
+        return None
 
 
 dt = doc("do_tre.csv")
-mo = [float(d["ms_quet_den_barrier"]) for d in dt if d["ket_qua"] in ("CHO_VAO", "CHO_RA")]
+mo = [x for x in (_so_ms(d) for d in dt if d["ket_qua"] in ("CHO_VAO", "CHO_RA")) if x is not None]
 print(f"== do_tre.csv: {len(dt)} lượt | " + ", ".join(f"{k} {v}" for k, v in Counter(d['ket_qua'] for d in dt).items()))
 if mo:
     mo.sort()

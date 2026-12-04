@@ -24,6 +24,7 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime
 
 import _goc  # noqa: F401
@@ -38,7 +39,10 @@ a = ap.parse_args()
 
 if not os.path.exists(nk.FILE_DB):
     raise SystemExit("Chưa có ft_log.db – chạy trạm trước (bash deploy/chay_tram.sh --server).")
-db = sqlite3.connect(nk.FILE_DB)
+with closing(sqlite3.connect(nk.FILE_DB)) as db:
+    phien = db.execute("SELECT id, bat_dau, ket_thuc, ghi_chu FROM phien ORDER BY id").fetchall()
+if not phien:
+    raise SystemExit("Chưa có phiên nào.")
 
 
 def gio(ts):
@@ -58,9 +62,6 @@ def thoi_luong(giay):
     return f"{int(giay // 3600)} giờ {int(giay % 3600 // 60)} phút"
 
 
-phien = db.execute("SELECT id, bat_dau, ket_thuc, ghi_chu FROM phien ORDER BY id").fetchall()
-if not phien:
-    raise SystemExit("Chưa có phiên nào.")
 if a.ds:
     for pid, bd, kt, gc in phien:
         print(f"#{pid}  {ngay_gio(bd)} → {ngay_gio(kt) if kt else 'đang chạy'}  "
@@ -77,7 +78,7 @@ else:
     chon = [p_ for p_ in phien if p_[0] in so]
     if not chon:
         raise SystemExit(f"Không có phiên {a.phien}. Xem danh sách: --ds")
-cua_so = [(p_[1], p_[2] or time.time()) for p_ in chon]
+cua_so = [(p_[1], max(p_[1], p_[2] or time.time())) for p_ in chon]
 dang_chay = any(p_[2] is None for p_ in chon)
 pid = ",".join(str(p_[0]) for p_ in chon)
 ghi_chu = "; ".join(sorted({p_[3] for p_ in chon if p_[3]}))
@@ -85,18 +86,19 @@ bat_dau, ket_thuc = cua_so[0][0], max(e for _, e in cua_so)
 T = sum(e - b for b, e in cua_so)
 
 # ------------------------------------------------------------------ dựng khoảng lỗi từng thành phần
-su_kien = db.execute("SELECT ts, thanh_phan, loai, mo_ta FROM su_kien WHERE loai != 'INFO' AND ts <= ? "
-                     "ORDER BY ts, id", (ket_thuc,)).fetchall()
+with closing(sqlite3.connect(nk.FILE_DB)) as db:
+    su_kien = db.execute("SELECT ts, thanh_phan, loai, mo_ta FROM su_kien WHERE loai != 'INFO' AND ts <= ? "
+                         "ORDER BY ts, id", (ket_thuc,)).fetchall()
 khoang = []                                   # (bat_dau, ket_thuc, thanh_phan, loai, mo_ta, con_mo)
 dang_mo = {}                                  # thanh_phan -> (ts, loai, mo_ta)
 for ts, tp, loai, mt in su_kien:
     if tp in dang_mo:                         # sự kiện mới đóng khoảng cũ (FIXED, hoặc MASKED→FAILURE)
         t0, l0, m0 = dang_mo.pop(tp)
-        khoang.append((t0, ts, tp, l0, m0, False))
+        khoang.append((t0, max(t0, ts), tp, l0, m0, False))
     if loai in ("FAILURE", "MASKED_FAULT"):
         dang_mo[tp] = (ts, loai, mt)
 for tp, (t0, l0, m0) in dang_mo.items():
-    khoang.append((t0, ket_thuc, tp, l0, m0, True))
+    khoang.append((t0, max(t0, ket_thuc), tp, l0, m0, True))
 
 # cắt theo cửa sổ phiên
 khoang = [(max(b, wb), min(e, we), tp, l, m, mo) for b, e, tp, l, m, mo in khoang
@@ -127,17 +129,20 @@ def so_9(av):
 # ------------------------------------------------------------------ theo lượt (do_tre.csv)
 luot = []
 if os.path.exists(cf.FILE_DO_TRE):
-    for d in csv.DictReader(open(cf.FILE_DO_TRE, encoding="utf-8")):
-        try:
-            t = datetime.fromisoformat(d["thoi_gian"]).timestamp()
-        except (KeyError, ValueError):
-            continue
-        if any(wb - 1 <= t <= we + 1 for wb, we in cua_so):
-            luot.append(d)
+    with open(cf.FILE_DO_TRE, encoding="utf-8") as f_dt:
+        for d in csv.DictReader(f_dt):
+            try:
+                t = datetime.fromisoformat(d["thoi_gian"]).timestamp()
+                ms_val = float(d.get("ms_quet_den_barrier") or 0)
+            except (KeyError, ValueError, TypeError):
+                continue
+            if any(wb - 1 <= t <= we + 1 for wb, we in cua_so):
+                d["_ms"] = ms_val
+                luot.append(d)
 khong_pv = [d for d in luot if d.get("auth_method") == "KHONG" or d.get("ket_qua") == "LOI"]
 theo_auth = defaultdict(list)
 for d in luot:
-    theo_auth[d.get("auth_method") or "?"].append(float(d.get("ms_quet_den_barrier") or 0))
+    theo_auth[d.get("auth_method") or "?"].append(d["_ms"])
 
 # ------------------------------------------------------------------ in kết quả
 ra = []
@@ -223,7 +228,8 @@ if luot:
         p(f"| {k} | {len(v)} | {len(v) / len(luot) * 100:.1f} % | {sum(v) / len(v):.0f} | {max(v):.0f} |")
     if khong_pv:
         p("")
-        p("Lượt không phục vụ được: " + "; ".join(f"{d['thoi_gian'][11:]} {d['ly_do']}" for d in khong_pv))
+        p("Lượt không phục vụ được: "
+          + "; ".join(f"{(d.get('thoi_gian') or '')[11:]} {d.get('ly_do') or ''}" for d in khong_pv))
 else:
     p("(không có lượt nào trong phiên)")
 

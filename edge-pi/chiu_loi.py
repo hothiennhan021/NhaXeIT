@@ -5,8 +5,12 @@ CƠ CHẾ CHỊU LỖI của trạm (Lecture 4 – bước 2 cô lập, bước 
                     đóng VideoCapture, tự mở lại mỗi 2 s. chup() ném CameraLoi (Exception thường)
                     thay cho SystemExit, để luồng xử lý không chết.
 - GiamSat         : luồng nền 0,5 s/lần xem camera + đầu đọc thẻ, ghi MASKED_FAULT / FAILURE / FIXED.
-- KetNoiServer    : luồng nền ping /api/health mỗi 5 s; mất mạng → trạm chuyển sang quyết định cục bộ
-                    (MASKED_FAULT "mang"), có mạng lại → gửi bù hàng đợi offline_queue.db (FIXED).
+- CameraDuPhong   : chế độ tại trạm – camera chính hỏng thì lấy khung camera còn lại (che giấu thật sự).
+- KetNoiServer    : luồng nền ping /api/health mỗi 5 s TRÊN CÙNG POOL KẾT NỐI với luồng gửi sự kiện (giữ
+                    socket HTTPS luôn ấm), /api/ping-db mỗi GIU_AM_DB_GIAY (giữ Neon không ngủ); mất mạng → trạm
+                    chuyển sang quyết định cục bộ (MASKED_FAULT "mang"), có mạng lại → gửi bù hàng đợi
+                    offline_queue.db (FIXED). Lượt server trả lỗi cố định (4xx, hoặc 5xx quá 5 lần) được đưa
+                    ra khỏi hàng đợi (da_gui=2) để không chặn các lượt sau.
 """
 import json
 import os
@@ -15,12 +19,14 @@ import threading
 import time
 from contextlib import contextmanager
 
+import config as cf
 import nhat_ky_loi as nk
 
 CAMERA_MAT_KHUNG_GIAY = 2.0     # không có khung mới quá thời gian này = camera hỏng
 CAMERA_THU_LAI_GIAY = 2.0
 PING_GIAY = 5.0                 # chu kỳ kiểm tra server
 PING_TIMEOUT = 4.0
+SO_LAN_LOI_TOI_DA = 5           # 1 lượt gửi bù bị server trả 5xx quá số lần này → bỏ khỏi hàng đợi
 
 
 class CameraLoi(Exception):
@@ -34,6 +40,7 @@ class CameraTuPhucHoi:
         self.hong = cam is None
         self.luc_hong = time.time() if cam is None else None     # lúc mất khung hình cuối cùng
         self._khoa = threading.Lock()
+        self._dung = threading.Event()
         self.chay_tiep = True
         threading.Thread(target=self._canh_gac, daemon=True).start()
 
@@ -68,31 +75,56 @@ class CameraTuPhucHoi:
     def _canh_gac(self):
         """Tự phục hồi: đóng camera hỏng, mở lại tới khi được."""
         from nhan_dien_bien_so import CameraNen
-        while self.chay_tiep:
-            time.sleep(0.5)
+        while self.chay_tiep and not self._dung.wait(0.5):
             if not self.hong:
                 self.ok                                 # noqa: B018 – kiểm tra khung cũ
                 continue
-            cu, self.cam = self.cam, None
+            with self._khoa:
+                cu, self.cam = self.cam, None
             if cu is not None:
                 try:
                     cu.dong()
                 except Exception:                       # noqa: BLE001
                     pass
-            time.sleep(CAMERA_THU_LAI_GIAY)
+            if self._dung.wait(CAMERA_THU_LAI_GIAY):
+                break
             try:
                 moi = CameraNen(self.chi_so)            # có 3 s chờ camera chỉnh sáng
             except BaseException as e:                  # noqa: BLE001
                 if isinstance(e, KeyboardInterrupt):
                     raise
                 continue
-            self.cam, self.hong, self.luc_hong = moi, False, None
+            with self._khoa:
+                if not self.chay_tiep:
+                    moi.dong()
+                    break
+                self.cam, self.hong, self.luc_hong = moi, False, None
             print(f"[CAMERA] {self.ten} đã mở lại", flush=True)
 
     def dong(self):
         self.chay_tiep = False
-        if self.cam is not None:
-            self.cam.dong()
+        self._dung.set()
+        with self._khoa:
+            cu, self.cam = self.cam, None
+        if cu is not None:
+            cu.dong()
+
+
+class CameraDuPhong:
+    """Dư thừa không gian cho chế độ tại trạm (demo.py gọi thẳng cam_bien/cam_mat): camera chính hỏng thì
+    lấy khung của camera còn lại, đúng với MASKED_FAULT mà GiamSat ghi. Cả 2 hỏng → CameraLoi."""
+
+    def __init__(self, chinh, du_phong):
+        self.chinh, self.du_phong = chinh, du_phong
+
+    def chup(self):
+        try:
+            return self.chinh.chup()
+        except CameraLoi:
+            return self.du_phong.chup()
+
+    def dong(self):
+        self.chinh.dong()                               # mỗi bản bọc đóng camera chính của nó
 
 
 # ============================================================ giám sát thiết bị
@@ -102,15 +134,19 @@ class GiamSat:
 
     def __init__(self, cam_bien, cam_mat, hai_cam, dau_doc):
         self.cam_bien, self.cam_mat, self.hai_cam, self.dau_doc = cam_bien, cam_mat, hai_cam, dau_doc
+        self._dung = threading.Event()
         threading.Thread(target=self._chay, daemon=True).start()
 
     def _chay(self):
-        while True:
+        while not self._dung.is_set():
             try:
                 self.kiem_tra()
             except Exception as e:                      # noqa: BLE001
                 print(f"[GIÁM SÁT] lỗi: {e}", flush=True)
-            time.sleep(0.5)
+            self._dung.wait(0.5)
+
+    def dong(self):
+        self._dung.set()
 
     def kiem_tra(self):
         b = self.cam_bien.ok
@@ -146,15 +182,25 @@ class GiamSat:
 
 # ============================================================ server + hàng đợi offline
 FILE_HANG_DOI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "offline_queue.db")
+_khoa_tao_bang = threading.Lock()
+_bang_da_tao = set()
 
 
 @contextmanager
 def _db_hang_doi():
+    co_san = os.path.exists(FILE_HANG_DOI) and os.path.getsize(FILE_HANG_DOI) > 0
     c = sqlite3.connect(FILE_HANG_DOI, timeout=5)
     try:
-        c.execute("""CREATE TABLE IF NOT EXISTS hang_doi (
-            event_id TEXT PRIMARY KEY, ts REAL, payload TEXT,
-            ket_qua_cuc_bo TEXT, ket_qua_server TEXT, da_gui INTEGER DEFAULT 0)""")
+        with _khoa_tao_bang:
+            if not co_san or FILE_HANG_DOI not in _bang_da_tao:  # tạo lại cả khi file DB bị xoá giữa chừng
+                c.execute("""CREATE TABLE IF NOT EXISTS hang_doi (
+                    event_id TEXT PRIMARY KEY, ts REAL, payload TEXT,
+                    ket_qua_cuc_bo TEXT, ket_qua_server TEXT, da_gui INTEGER DEFAULT 0,
+                    so_lan_loi INTEGER DEFAULT 0)""")
+                if "so_lan_loi" not in {r[1] for r in c.execute("PRAGMA table_info(hang_doi)")}:
+                    c.execute("ALTER TABLE hang_doi ADD COLUMN so_lan_loi INTEGER DEFAULT 0")   # DB từ bản cũ
+                c.commit()
+                _bang_da_tao.add(FILE_HANG_DOI)
         yield c
         c.commit()
     finally:
@@ -163,40 +209,94 @@ def _db_hang_doi():
 
 class KetNoiServer:
     def __init__(self, session, url_su_kien, post_fn):
-        # Session riêng cho luồng nền (ping + gửi bù): requests.Session không an toàn khi 2 luồng
-        # dùng chung; luồng xử lý lượt xe vẫn dùng session chính.
+        # Session riêng cho luồng nền (ping + gửi bù) vì requests.Session không an toàn khi 2 luồng dùng chung,
+        # NHƯNG dùng chung HTTPAdapter (pool urllib3, an toàn đa luồng) với session chính: socket HTTPS mà ping
+        # vừa dùng (5 s/lần) chính là socket lượt xe kế tiếp lấy ra (pool LIFO) → không phải bắt tay TLS lại,
+        # không dính socket cũ đã bị đóng ngầm (gây báo nhầm OFFLINE).
         import requests
         self.session = requests.Session()
         self.session.headers.update(session.headers)
+        for tien_to in ("https://", "http://"):
+            self.session.mount(tien_to, session.get_adapter(tien_to))
         self.url_su_kien, self.post = url_su_kien, post_fn
-        self.url_health = url_su_kien.rsplit("/api/", 1)[0] + "/api/health"
-        self.online = True                              # lạc quan lúc đầu; luồng ping sẽ sửa
+        goc = url_su_kien.rsplit("/api/", 1)[0]
+        self.url_health, self.url_ping_db = goc + "/api/health", goc + "/api/ping-db"
+        self._khoa_tt = threading.Lock()
+        # Khớp với ft_log.db: nếu phiên trước chết lúc đang mất mạng thì giữ False để đóng MASKED_FAULT khi có mạng lại
+        self.online = nk.trang_thai_mo("mang") is None
+        self.luc_hoat_dong, self._luc_ping_db = time.time(), 0.0
         self._dang_gui = threading.Lock()
+        self._dung = threading.Event()
         threading.Thread(target=self._chay, daemon=True).start()
 
     # ---------------------------------------------------- trạng thái
+    def co_hoat_dong(self):
+        """Gọi mỗi lượt quẹt: còn xe ra vào thì còn giữ ấm cơ sở dữ liệu."""
+        self.luc_hoat_dong = time.time()
+
     def danh_dau_mat_mang(self, ly_do):
-        if self.online:
+        with self._khoa_tt:
+            chuyen = self.online
             self.online = False
+        if chuyen or nk.trang_thai_mo("mang") is None:
             nk.che("mang", f"mất kết nối server ({ly_do}) → quyết định cục bộ, xếp hàng đợi")
 
-    def _chay(self):
-        while True:
-            ly_do = ""
-            try:
-                r = self.session.get(self.url_health, timeout=PING_TIMEOUT)
-                ok = r.status_code < 500
-                ly_do = f"HTTP {r.status_code}"
-            except Exception as e:                      # noqa: BLE001
-                ok, ly_do = False, e.__class__.__name__
+    def _kiem_tra_server(self):
+        try:
+            r = self.session.get(self.url_health, timeout=PING_TIMEOUT)
+            ly_do = f"HTTP {r.status_code}"
+            ok = r.status_code == 200
             if ok:
-                if not self.online:
+                d = r.json()
+                ok = isinstance(d, dict) and d.get("ok") is True
+                if not ok:
+                    ly_do = "health không hợp lệ"
+            if ok and not self.online:
+                # Vừa mất kết nối / lỗi DB → kiểm tra cả DB trước khi báo FIXED & gửi bù (tránh đốt lượt khi DB sập)
+                rp = self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
+                if rp.status_code == 200:
+                    self._luc_ping_db = time.time()
+                elif rp.status_code not in (401, 404):
+                    ok, ly_do = False, f"ping-db HTTP {rp.status_code}"
+        except Exception as e:                          # noqa: BLE001
+            ok, ly_do = False, e.__class__.__name__
+        return ok, ly_do
+
+    def _chay(self):
+        while not self._dung.is_set():
+            ok, ly_do = self._kiem_tra_server()
+            if self._dung.is_set():
+                break
+            if ok:
+                with self._khoa_tt:
+                    vua_co_lai = not self.online
                     self.online = True
+                if vua_co_lai or nk.trang_thai_mo("mang") is not None:
                     nk.da_sua("mang", "có lại kết nối server")
+                self._giu_am_db()
                 self.gui_bu()
             else:
                 self.danh_dau_mat_mang(ly_do)
-            time.sleep(PING_GIAY)
+            self._dung.wait(PING_GIAY)
+
+    def dong(self):
+        self._dung.set()
+        with self._dang_gui:                            # chờ gửi bù đang dở (nếu có) ghi xong SQLite
+            pass
+        self.session.close()
+
+    def _giu_am_db(self):
+        """Truy vấn nhẹ SELECT 1 qua /api/ping-db: Neon không ngủ + pool của server không bị làm mới → lượt quẹt
+        đầu tiên sau lúc vắng xe không chậm thêm ~0,75 s. Chỉ khi trạm còn hoạt động (config.py)."""
+        bay_gio = time.time()
+        if (not cf.GIU_AM_DB_GIAY or bay_gio - self._luc_ping_db < cf.GIU_AM_DB_GIAY
+                or bay_gio - self.luc_hoat_dong > cf.GIU_AM_DB_TRONG_GIAY):
+            return
+        self._luc_ping_db = bay_gio
+        try:
+            self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
+        except Exception:                               # noqa: BLE001 – chỉ là giữ ấm, lỗi thì thôi
+            pass
 
     # ---------------------------------------------------- hàng đợi
     def xep_hang(self, payload, ket_qua_cuc_bo):
@@ -212,7 +312,10 @@ class KetNoiServer:
             return 0
 
     def gui_bu(self):
-        """Gửi lại các lượt đã xử lý cục bộ khi mất mạng. Cùng event_id → server không ghi trùng."""
+        """Gửi lại các lượt đã xử lý cục bộ khi mất mạng. Cùng event_id → server không ghi trùng.
+        Lỗi mạng → dừng, lần sau gửi tiếp. Server trả lỗi cố định cho 1 lượt (4xx trừ 401/408/429, hoặc 5xx
+        quá SO_LAN_LOI_TOI_DA lần) → đánh dấu da_gui=2 (cần hậu kiểm) rồi gửi tiếp các lượt sau."""
+        import requests
         if not self._dang_gui.acquire(blocking=False):
             return
         try:
@@ -221,23 +324,49 @@ class KetNoiServer:
                                 "WHERE da_gui=0 ORDER BY ts").fetchall()
             if not cho:
                 return
-            gui = lech = 0
+            gui = lech = bo = 0
             for eid, pl, kq_cb in cho:
+                if self._dung.is_set():
+                    break
                 try:
                     data = self.post(self.session, json.loads(pl), so_lan=1)
                 except PermissionError:
                     break
+                except requests.exceptions.HTTPError as e:
+                    ma = e.response.status_code if e.response is not None else 0
+                    with _db_hang_doi() as c:
+                        c.execute("UPDATE hang_doi SET so_lan_loi = so_lan_loi + 1 WHERE event_id=?", (eid,))
+                        n = c.execute("SELECT so_lan_loi FROM hang_doi WHERE event_id=?", (eid,)).fetchone()[0]
+                        if (400 <= ma < 500 and ma not in (401, 403, 404, 408, 429)) or n >= SO_LAN_LOI_TOI_DA:
+                            c.execute("UPDATE hang_doi SET da_gui=2, ket_qua_server=? WHERE event_id=?",
+                                      (f"HTTP {ma}", eid))
+                            bo_qua = True
+                        else:
+                            bo_qua = False
+                    if not bo_qua:
+                        if ma >= 500:
+                            self.danh_dau_mat_mang(f"gửi bù HTTP {ma}")
+                        break                           # lỗi server/cấu hình tạm thời → để lần sau
+                    bo += 1
+                    nk.ghi("dong_bo", "INFO", f"Lượt {eid}: server trả HTTP {ma} sau {n} lần gửi – bỏ khỏi "
+                                              f"hàng đợi, cần hậu kiểm (cục bộ {kq_cb})")
+                    continue
                 except Exception:                       # noqa: BLE001
                     break                               # mất mạng lại → để lần sau
                 kq_sv = data.get("result", "?")
                 with _db_hang_doi() as c:
                     c.execute("UPDATE hang_doi SET da_gui=1, ket_qua_server=? WHERE event_id=?", (kq_sv, eid))
                 gui += 1
-                if kq_sv != kq_cb and data.get("status") != "ignored":
+                if kq_sv != kq_cb:
                     lech += 1
-                    nk.ghi("dong_bo", "INFO", f"Lượt {eid}: cục bộ {kq_cb}, server {kq_sv} – cần hậu kiểm")
-            if gui:
+                    # "ignored" = server ĐÃ xử lý lượt gốc (trạm hết giờ chờ sau khi server ghi xong) → barrier
+                    # theo kết quả cục bộ nhưng server ghi kết quả khác: đúng là trường hợp cần hậu kiểm nhất
+                    nk.ghi("dong_bo", "INFO", f"Lượt {eid}: cục bộ {kq_cb}, server {kq_sv}"
+                           + (" (server đã xử lý lượt gốc)" if data.get("status") == "ignored" else "")
+                           + " – cần hậu kiểm")
+            if gui or bo:
                 nk.ghi("dong_bo", "INFO", f"Đã gửi bù {gui}/{len(cho)} lượt offline lên server"
-                       + (f", {lech} lượt lệch kết quả" if lech else ""))
+                       + (f", {lech} lượt lệch kết quả" if lech else "")
+                       + (f", {bo} lượt bị server từ chối nhận" if bo else ""))
         finally:
             self._dang_gui.release()

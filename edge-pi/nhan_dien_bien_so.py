@@ -51,6 +51,7 @@ class CameraNen:
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
+            self.cap.release()
             raise SystemExit("Không mở được camera. Kiểm tra: ls /dev/video*")
         self.co_khung, self.chay_tiep = False, True
         self.luc_khung = 0.0                # lúc grab thành công gần nhất (giám sát camera treo/rút)
@@ -58,6 +59,7 @@ class CameraNen:
         threading.Thread(target=self._doc, daemon=True).start()
         time.sleep(3)                       # đợi camera tự chỉnh sáng
         if not self.co_khung:
+            self.dong()                     # dừng luồng grab + nhả thiết bị: lần tự mở lại sau không bị EBUSY
             raise SystemExit("Không đọc được khung hình từ camera")
 
     def _doc(self):
@@ -78,9 +80,15 @@ class CameraNen:
         return f
 
     def dong(self):
+        """Dừng luồng grab rồi nhả camera TRONG khoá: không release lúc luồng khác đang grab/retrieve
+        (giải phóng bộ đệm đang dùng có thể làm tiến trình chết SIGSEGV). Camera treo hẳn thì sau 2 s vẫn nhả."""
         self.chay_tiep = False
-        time.sleep(0.1)
-        self.cap.release()
+        lay = self.khoa.acquire(timeout=2.0)
+        try:
+            self.cap.release()
+        finally:
+            if lay:
+                self.khoa.release()
 
 
 # ------------------------------------------------------------ xử lý ký tự
@@ -204,6 +212,8 @@ class NhanDienBienSo:
         x1, y1 = max(0, int(x1 - dx)), max(0, int(y1 - dy))
         x2, y2 = min(w, int(x2 + dx)), min(h, int(y2 + dy))
         vung = anh[y1:y2, x1:x2]
+        if vung.size == 0:
+            return {"thay_bien": False, **t}
 
         s = time.perf_counter()
         rk = self.m_ky_tu(vung, imgsz=IMGSZ, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]

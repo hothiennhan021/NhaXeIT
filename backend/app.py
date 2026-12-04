@@ -5,7 +5,6 @@ import math
 import difflib
 import threading
 from contextlib import contextmanager
-import psycopg2
 from psycopg2 import pool as pg_pool, OperationalError, InterfaceError
 from psycopg2.errors import UniqueViolation
 from psycopg2.extensions import connection as PgConnection
@@ -49,7 +48,7 @@ MAX_FACES = 5
 _FLOAT32_MAX = 3.4028234e38
 VEHICLE_TYPES = ("xe máy", "ô tô", "xe đạp điện")
 DB_POOL_MAX = _parse_int_env("DB_POOL_MAX", 5, min_val=1)
-DB_POOL_MIN = min(DB_POOL_MAX, _parse_int_env("DB_POOL_MIN", 2, min_val=1))
+DB_POOL_MIN = min(DB_POOL_MAX, _parse_int_env("DB_POOL_MIN", 1, min_val=1))
 DB_POOL_WAIT_S = _parse_int_env("DB_POOL_WAIT_S", 5, min_val=1)
 DB_IDLE_RECYCLE_S = _parse_int_env("DB_IDLE_RECYCLE_S", 240, min_val=10)
 
@@ -210,6 +209,18 @@ def health():
     }
 
 
+@app.get("/api/ping-db", include_in_schema=False, dependencies=[Depends(require_device)])
+def ping_db():
+    """Trạm gọi định kỳ (mỗi ~60 s khi còn hoạt động) để Neon không tự ngủ và pool không bị làm mới:
+    lượt quẹt đầu tiên sau lúc vắng xe không phải chờ ~0,75 s đánh thức DB. Cần DEVICE_API_KEY."""
+    def _run(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS ok;")
+            return {"ok": cur.fetchone()["ok"] == 1}
+
+    return _call_read(_run)
+
+
 # Vector khuôn mặt: kiểm tra & chuyển sang dạng text "[...]" cho pgvector (float32)
 def _is_valid_float32(x) -> bool:
     if not isinstance(x, (int, float)) or isinstance(x, bool):
@@ -222,7 +233,10 @@ def _is_valid_float32(x) -> bool:
 
 
 def _is_valid_face_vector(v: Optional[List[float]]) -> bool:
-    return bool(v and len(v) == FACE_DIM and all(_is_valid_float32(x) for x in v))
+    if not (v and len(v) == FACE_DIM and all(_is_valid_float32(x) for x in v)):
+        return False
+    norm_sq = sum(float(x) * float(x) for x in v)
+    return math.isfinite(norm_sq) and 1e-12 < norm_sq < 1e30
 
 
 def validate_face_vectors(faces: List[List[float]]):
@@ -326,6 +340,8 @@ def receive_scanned_card(payload: dict):
     uid = (raw_uid or "").strip().upper()
     if not uid:
         return {"status": "error", "message": "UID trống"}
+    if len(uid) > 50:
+        raise HTTPException(status_code=400, detail="Mã UID quá dài (tối đa 50 ký tự)!")
     ts = time.time()
     for attempt in range(2):
         try:
@@ -356,6 +372,16 @@ def get_latest_scanned_card():
     return _call_read(_run)
 
 
+def _validate_resident_fields(full_name: str, apartment: str, phone: Optional[str],
+                              uid_rfid: str, plate: str, vehicle_type: str):
+    if not (full_name and apartment and uid_rfid and plate and vehicle_type):
+        raise HTTPException(status_code=400, detail="Họ tên, căn hộ, mã thẻ, biển số và loại xe không được để trống!")
+    if len(full_name) > 100 or len(apartment) > 50 or (phone and len(phone) > 20) or len(uid_rfid) > 50 or len(plate) > 20:
+        raise HTTPException(status_code=400, detail="Thông tin vượt quá độ dài tối đa cho phép!")
+    if vehicle_type not in VEHICLE_TYPES:
+        raise HTTPException(status_code=400, detail="Loại xe không hợp lệ!")
+
+
 # ĐĂNG KÝ GIỮ XE MỚI (Cư dân + Cấp thẻ RFID + Đăng ký biển số xe 1 bước)
 @app.post("/api/register-parking", dependencies=[Depends(require_admin)])
 def register_parking(data: ResidentRegisterRequest):
@@ -363,11 +389,13 @@ def register_parking(data: ResidentRegisterRequest):
     faces = data.face_embeddings or []
     validate_face_vectors(faces)
 
+    full_name = data.full_name.strip()
+    apartment = data.apartment.strip()
+    phone = (data.phone or "").strip() or None
     uid_rfid = data.uid_rfid.strip().upper()
     plate = data.plate_number.strip().upper()
     vehicle_type = data.vehicle_type.strip()
-    if vehicle_type not in VEHICLE_TYPES:
-        raise HTTPException(status_code=400, detail="Loại xe không hợp lệ!")
+    _validate_resident_fields(full_name, apartment, phone, uid_rfid, plate, vehicle_type)
 
     for attempt in range(2):
         wrote = False
@@ -389,7 +417,7 @@ def register_parking(data: ResidentRegisterRequest):
                     cur.execute("""
                         INSERT INTO users (full_name, apartment, phone, role)
                         VALUES (%s, %s, %s, 'resident') RETURNING user_id;
-                    """, (data.full_name.strip(), data.apartment.strip(), data.phone.strip() if data.phone else None))
+                    """, (full_name, apartment, phone))
                     user_id = cur.fetchone()["user_id"]
 
                     # 4. Cấp Thẻ RFID
@@ -441,10 +469,7 @@ def update_resident(user_id: int, data: ResidentUpdateRequest):
     uid_rfid = data.uid_rfid.strip().upper()
     plate = data.plate_number.strip().upper()
     vehicle_type = data.vehicle_type.strip()
-    if not (full_name and apartment and uid_rfid and plate and vehicle_type):
-        raise HTTPException(status_code=400, detail="Họ tên, căn hộ, mã thẻ, biển số và loại xe không được để trống!")
-    if vehicle_type not in VEHICLE_TYPES:
-        raise HTTPException(status_code=400, detail="Loại xe không hợp lệ!")
+    _validate_resident_fields(full_name, apartment, phone, uid_rfid, plate, vehicle_type)
 
     for attempt in range(2):
         wrote = False
@@ -626,7 +651,7 @@ LEFT JOIN (
     LIMIT 1
 ) AS cr ON TRUE
 LEFT JOIN LATERAL (
-    SELECT MAX(1 - (f.embedding <=> %(vec)s::vector)) AS face_sim
+    SELECT MAX(NULLIF(1 - (f.embedding <=> %(vec)s::vector), 'NaN'::float8)) AS face_sim
     FROM face_embeddings f
     WHERE %(vec)s::text IS NOT NULL AND f.user_id = cr.user_id
 ) AS fs ON TRUE;
@@ -668,8 +693,12 @@ def process_gate_event(event: GateEventRequest):
     direction = (event.direction or "").strip().upper()
     if direction not in ("IN", "OUT"):
         raise HTTPException(status_code=400, detail="Chiều xe không hợp lệ (phải là IN hoặc OUT)!")
+    event_id = (event.event_id or "").strip()[:64]
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Thiếu event_id!")
     uid_raw = event.uid_rfid or ""
     uid_rfid = uid_raw.strip().upper()
+    plate_log = event.plate_read[:20] if event.plate_read else None
 
     has_valid_vec = _is_valid_face_vector(event.face_embedding)
     vec_text = to_pgvector(event.face_embedding) if has_valid_vec else None
@@ -680,7 +709,7 @@ def process_gate_event(event: GateEventRequest):
             with db() as conn:
                 with conn.cursor() as cur:
                     # RT1 (chỉ đọc, an toàn để retry 1 lần nếu mất kết nối nhàn rỗi)
-                    cur.execute(_GATE_READ_SQL, {"eid": event.event_id, "uid": uid_rfid, "uid_raw": uid_raw, "vec": vec_text})
+                    cur.execute(_GATE_READ_SQL, {"eid": event_id, "uid": uid_rfid, "uid_raw": uid_raw, "vec": vec_text})
                     row = cur.fetchone()
 
                     # 1. Chống gửi trùng lặp event_id
@@ -695,17 +724,17 @@ def process_gate_event(event: GateEventRequest):
                     if row["card_id"] is None:
                         wrote = True
                         cur.execute(_GATE_EARLY_DENY_SQL, {
-                            "eid": event.event_id,
+                            "eid": event_id,
                             "gate": event.gate_id,
                             "card": None,
                             "veh": None,
                             "dir": direction,
-                            "plate": event.plate_read,
+                            "plate": plate_log,
                             "reason": "Thẻ RFID chưa được đăng ký trong hệ thống",
                         })
                         ins = cur.fetchone()
                         if not ins:
-                            existing_res = _fetch_existing_event_result(cur, event.event_id)
+                            existing_res = _fetch_existing_event_result(cur, event_id)
                             conn.commit()
                             return {"status": "ignored", "message": "Event already processed", "result": existing_res}
                         conn.commit()
@@ -714,25 +743,25 @@ def process_gate_event(event: GateEventRequest):
                     if row["status"] != "active":
                         wrote = True
                         cur.execute(_GATE_EARLY_DENY_SQL, {
-                            "eid": event.event_id,
+                            "eid": event_id,
                             "gate": event.gate_id,
                             "card": row["card_id"],
                             "veh": row["vehicle_id"],
                             "dir": direction,
-                            "plate": event.plate_read,
+                            "plate": plate_log,
                             "reason": "Thẻ RFID đang bị khóa",
                         })
                         ins = cur.fetchone()
                         if not ins:
-                            existing_res = _fetch_existing_event_result(cur, event.event_id)
+                            existing_res = _fetch_existing_event_result(cur, event_id)
                             conn.commit()
                             return {"status": "ignored", "message": "Event already processed", "result": existing_res}
                         conn.commit()
                         return {"result": "DENIED", "open_barrier": False, "reason": "Thẻ đang bị khóa"}
 
                     # 3. So khớp biển số xe (Decision Engine theo sơ đồ)
-                    reg_plate = (row["plate_number"] or "").replace(".", "").replace("-", "").upper()
-                    read_plate = (event.plate_read or "").replace(".", "").replace("-", "").upper()
+                    reg_plate = (row["plate_number"] or "").replace(".", "").replace("-", "").replace(" ", "").upper()
+                    read_plate = (event.plate_read or "").replace(".", "").replace("-", "").replace(" ", "").upper()
 
                     sim_bs = 0.0
                     plate_match = False
@@ -755,7 +784,7 @@ def process_gate_event(event: GateEventRequest):
                         # 4. Fallback nhận diện khuôn mặt nếu gửi kèm vector hợp lệ
                         if has_valid_vec:
                             face_used = True
-                            if row["face_sim"] is not None:
+                            if row["face_sim"] is not None and math.isfinite(float(row["face_sim"])):
                                 sim_km = round(float(row["face_sim"]) * 100, 2)
                                 if sim_km >= FACE_THRESHOLD:
                                     result = "ALLOWED"
@@ -771,12 +800,12 @@ def process_gate_event(event: GateEventRequest):
                     # RT2: Ghi Parking Logs + cập nhật is_inside nguyên tử
                     wrote = True
                     cur.execute(_GATE_WRITE_SQL, {
-                        "eid": event.event_id,
+                        "eid": event_id,
                         "gate": event.gate_id,
                         "card": row["card_id"],
                         "veh": row["vehicle_id"],
                         "dir": direction,
-                        "plate": event.plate_read,
+                        "plate": plate_log,
                         "sim_bs": sim_bs,
                         "sim_km": sim_km,
                         "face_used": face_used,
@@ -787,7 +816,7 @@ def process_gate_event(event: GateEventRequest):
                     })
                     ins = cur.fetchone()
                     if not ins or ins["log_id"] is None:
-                        existing_res = _fetch_existing_event_result(cur, event.event_id)
+                        existing_res = _fetch_existing_event_result(cur, event_id)
                         conn.commit()
                         return {"status": "ignored", "message": "Event already processed", "result": existing_res}
 

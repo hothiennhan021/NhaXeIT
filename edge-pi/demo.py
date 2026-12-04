@@ -19,7 +19,6 @@ Cần cùng thư mục: nhan_dien_bien_so.py, khuon_mat.py, models/
 """
 import argparse
 import csv
-import json
 import os
 import time
 from datetime import datetime
@@ -29,6 +28,7 @@ import numpy as np
 
 from nhan_dien_bien_so import CameraNen, NhanDienBienSo, sim_bs
 from khuon_mat import NhanDienKhuonMat, doc_anh_thu_muc, sim_km
+from luu_tru import doc_json, ghi_json      # noqa: F401 – ghi nguyên tử, đọc chịu được file hỏng (tram.py dùng lại)
 
 NGUONG_BS = 0.85
 NGUONG_KM = 0.35
@@ -51,16 +51,7 @@ TINH_HUONG = [
 
 
 # ------------------------------------------------------------- lưu trữ giả lập
-def doc_json(f):
-    if not os.path.exists(f):
-        return {}
-    with open(f, encoding="utf8") as fp:
-        return json.load(fp)
-
-
-def ghi_json(f, d):
-    with open(f, "w", encoding="utf8") as fp:
-        json.dump(d, fp, ensure_ascii=False, indent=2)
+# doc_json / ghi_json: xem luu_tru.py
 
 
 def ghi_nhat_ky(dong):
@@ -140,7 +131,7 @@ class Demo:
         self.cu_dan = doc_json(FILE_CU_DAN)
         self.bai_xe = doc_json(FILE_BAI_XE)
         self.mau = {the: np.load(cd["vector_mau"]) for the, cd in self.cu_dan.items()
-                    if os.path.exists(cd["vector_mau"])}
+                    if os.path.exists(cd.get("vector_mau") or "")}
         os.makedirs(THU_MUC_ANH, exist_ok=True)
         print(f"Sẵn sàng sau {time.perf_counter() - t:.1f} s | RAM tiến trình: {ram_da_dung_mb():.0f} MB | "
               f"{len(self.cu_dan)} cư dân, {len(self.bai_xe)} xe trong bãi | "
@@ -183,7 +174,7 @@ class Demo:
 
         # So biển đọc được với biển đăng ký. Khớp -> lưu BIỂN ĐĂNG KÝ (tránh lưu biển đọc sai);
         # không khớp hoặc không đọc được -> không lưu biển, lúc ra xác thực bằng khuôn mặt.
-        bien_dk = cd.get("bien_so", "")
+        bien_dk = chuan_hoa_bien(cd.get("bien_so", ""))
         s_dk = sim_bs(bien, bien_dk) if bien and bien_dk else None
         if s_dk is not None and s_dk >= NGUONG_BS:
             bien_luu, ly_do = bien_dk, f"biển khớp đăng ký {bien_dk} (Sim_BS {s_dk:.3f})"
@@ -213,7 +204,8 @@ class Demo:
         # Luồng chính: biển số
         anh_b, bien, ms_b, ghi_chu = self.doc_bien()
         self.luu_anh(f"{gio}_{the}_ra_bien.jpg", anh_b)
-        s_bs = sim_bs(bien, luot["bien_so"]) if bien and luot["bien_so"] else None
+        bien_vao = chuan_hoa_bien(luot.get("bien_so", ""))
+        s_bs = sim_bs(bien, bien_vao) if bien and bien_vao else None
         print(f"     biển {ms_b:.0f} ms: {bien or ghi_chu}" + (f", Sim_BS = {s_bs:.3f}" if s_bs is not None else ""))
         if s_bs is not None and s_bs >= NGUONG_BS:
             return self.cho_ra(the, cd, bien, luot, s_bs, None, "bien_so", t0)

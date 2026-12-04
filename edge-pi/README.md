@@ -10,7 +10,8 @@ Quẹt thẻ RFID → đọc biển số (luồng chính) / khuôn mặt (dự p
 | `tram_gui.py` | **Màn hình trạm** (chạy khi demo): camera trực tiếp, ô thông báo, đèn barrier, nút quẹt thẻ ảo, xe trong bãi, nhật ký |
 | `tram.py` | Logic trạm (Pi tự quyết định). Chạy riêng thì không có cửa sổ, thông báo in ra terminal |
 | `main_edge.py` | Luồng của nhóm: gửi sự kiện lên server Vercel, server quyết định. Bản có giao diện: `tram_gui.py --server`; chạy file này trực tiếp = bản không cửa sổ |
-| `config.py` | Chân GPIO, góc servo, camera, thời gian. Chỉ sửa ở đây |
+| `config.py` | Chân GPIO, góc servo, camera, thời gian, timeout server, giữ ấm DB. Chỉ sửa ở đây |
+| `luu_tru.py` | Đọc/ghi JSON trạng thái: ghi nguyên tử (file tạm + đổi tên), file hỏng thì cất sang `.hong-*` |
 | `phan_cung.py` | RC522, servo, bảng thông báo. Linh kiện nào chưa cắm thì tự giả lập |
 | `demo.py`, `nhan_dien_bien_so.py`, `khuon_mat.py` | Logic AI (bản demo2 đã test) |
 | `demo_gui.py` | Giao diện thử AI (không cần phần cứng) |
@@ -81,7 +82,8 @@ Chạy khi demo / đo đạc: `bash deploy/chay_tram.sh --server` (trong desktop
 | Lỗi | Che giấu (masking) | Tự phục hồi (self-healing) | Nhật ký |
 |---|---|---|---|
 | Biển số mờ / AI biển lỗi | Server (hoặc cục bộ) dùng khuôn mặt | – | `auth_method=FACE_BACKUP` |
-| Mất mạng / server sập | Quyết định cục bộ bằng `cu_dan.json`, xếp `offline_queue.db` | Ping `/api/health` 5 s, có mạng → gửi bù (cùng `event_id`) | `MASKED_FAULT/FIXED mang` |
+| Mất mạng / server sập | Quyết định cục bộ bằng `cu_dan.json`, xếp `offline_queue.db` | Ping `/api/health` 5 s (chung pool kết nối với luồng gửi sự kiện → socket HTTPS luôn ấm), có mạng → gửi bù (cùng `event_id`); lượt server trả lỗi cố định bị đưa ra khỏi hàng đợi | `MASKED_FAULT/FIXED mang` |
+| Neon ngủ sau 5 phút vắng xe | – | `/api/ping-db` mỗi 60 s khi còn hoạt động (`GIU_AM_DB_*` trong `config.py`) | – |
 | 1 camera hỏng / rút | Dùng khung của camera còn lại | Không có khung > 2 s → đóng, mở lại mỗi 2 s | `MASKED_FAULT/FIXED camera_bien\|camera_mat` |
 | Cả 2 camera hỏng | Từ chối an toàn, barrier đóng | Như trên | `FAILURE/FIXED camera` |
 | RC522 hỏng / rút dây | Bảo vệ dùng nút quẹt thẻ ảo | Đọc VersionReg 2 s/lần, `MFRC522_Init` lại | `FAILURE/FIXED rfid` |
@@ -99,6 +101,11 @@ Chạy khi demo / đo đạc: `bash deploy/chay_tram.sh --server` (trong desktop
 | `tools/kich_ban_B_co_bien.md` | Kịch bản B – có biển: L1 + 100 lượt, Availability theo lượt |
 
 ## Lịch sử
+- 04/12/2026 – tối ưu tốc độ + sửa lỗi chịu lỗi: ping chung pool HTTPS với luồng gửi sự kiện + gửi lại ngay khi socket
+  cũ bị đóng; giữ ấm Neon (`/api/ping-db`, lượt đầu sau lúc vắng xe nhanh hơn ~0,75 s); timeout kết nối 2 s / đọc 3 s;
+  chỉ bỏ qua vector mặt khi biển đúng định dạng và khớp biển đăng ký (đoán sai → lấy mặt gửi lại); ghi JSON nguyên tử;
+  sổ sách (hàng đợi, CSV, ảnh) làm sau khi mở barrier; hàng đợi offline không bị kẹt vì 1 lượt lỗi; barrier không bị
+  hẹn giờ đóng cũ đè; chống quẹt lặp; camera tự mở lại không rò thiết bị; giao diện không đứng khi lỗi; SIGTERM đóng trạm đúng cách.
 - 02/12/2026 – chịu lỗi: server là luồng chính, trạm tự quyết làm dự phòng khi mất mạng; camera/RFID/tiến trình
   tự phục hồi; nhật ký lỗi + tính Availability. Sửa lỗi: camera rút làm luồng xử lý GUI chết im lặng (SystemExit).
 - 26/11/2026 – gộp `edge_gateway` của nhóm: giữ luồng gửi server thành `main_edge.py` (bỏ Combros, dùng driver

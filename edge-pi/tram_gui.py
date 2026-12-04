@@ -15,6 +15,7 @@ Khung hình xem trước TẠM DỪNG trong lúc xử lý 1 lượt (để thờ
 """
 import io
 import queue
+import signal
 import sys
 import threading
 import time
@@ -137,16 +138,31 @@ class TramGUI:
         tb, b = self.tram.tb, self.tram.barrier
         mo_goc, dong_goc = b.mo, b.dong
 
+        khoa_gui = threading.Lock()
+        the_he = [0]
+
         def hien(*dong):                                # đã có ô thông báo trên cửa sổ, không in ra nữa
             self.tb_dong = (tuple(dong) + ("", ""))[:2]
 
         def mo():
+            with khoa_gui:
+                the_he[0] += 1
+                self.barrier_mo_luc = time.time()
             mo_goc()
-            self.barrier_mo_luc = time.time()
+            with khoa_gui:
+                the_he[0] += 1
+                if self.barrier_mo_luc is None:
+                    self.barrier_mo_luc = time.time()
 
-        def dong():
-            dong_goc()
-            self.barrier_mo_luc = None
+        def dong(*a, **k):                              # chi_khi=... từ hẹn giờ tự đóng của phan_cung
+            with khoa_gui:
+                g0 = the_he[0]
+            da_dong = dong_goc(*a, **k)
+            if da_dong is not False:                    # chỉ tắt đèn MỞ khi chưa có xe mới mở chen vào lúc chờ ngắt xung
+                with khoa_gui:
+                    if the_he[0] == g0:
+                        self.barrier_mo_luc = None
+            return da_dong
 
         tb.hien, b.mo, b.dong = hien, mo, dong       # Timer tự đóng gọi self.dong → cũng qua bản bọc
 
@@ -193,10 +209,21 @@ class TramGUI:
                else "the" if s.startswith("\n--- Quẹt") or s.startswith("--- Quẹt") else None)
         self.o_log.configure(state="normal")
         self.o_log.insert("end", s, tag)
+        if int(self.o_log.index("end-1c").split(".")[0]) > 500:
+            self.o_log.delete("1.0", "end-400l")
         self.o_log.see("end")
         self.o_log.configure(state="disabled")
 
     def nhip(self):
+        try:
+            self._nhip()
+        except Exception as e:                           # noqa: BLE001 – nhịp vẽ không được chết: chết là cửa sổ đứng hình
+            sys.__stdout__.write(f"[GUI] lỗi nhịp vẽ: {type(e).__name__}: {e}\n")
+        finally:
+            if not self.dang_dong:
+                self.root.after(NHIP_MS, self.nhip)
+
+    def _nhip(self):
         if self.loi_khoi_dong and not self.dang_dong:
             self.ma_thoat = 1
             return self.thoat(binh_thuong=False)
@@ -232,13 +259,11 @@ class TramGUI:
                 if self.tram.hai_cam:
                     if not self.o_cam_mat.winfo_ismapped():
                         self.o_cam_mat.pack(side="left", padx=(6, 0))
-                    self.anh = self.ve(self.o_cam, self.khung(self.tram.ai.cam_bien), RONG_2, CAO_2, "BIEN SO")
-                    self.anh_mat = self.ve(self.o_cam_mat, self.khung(self.tram.ai.cam_mat), RONG_2, CAO_2, "KHUON MAT")
+                    self.anh = self.ve(self.o_cam, self.khung(self.tram.cam_bien), RONG_2, CAO_2, "BIEN SO")
+                    self.anh_mat = self.ve(self.o_cam_mat, self.khung(self.tram.cam_mat), RONG_2, CAO_2, "KHUON MAT")
                 else:
-                    self.anh = self.ve(self.o_cam, self.khung(self.tram.ai.cam_bien), RONG_XEM, CAO_XEM,
+                    self.anh = self.ve(self.o_cam, self.khung(self.tram.cam_bien), RONG_XEM, CAO_XEM,
                                        "BIEN SO + KHUON MAT")
-        if not self.dang_dong:
-            self.root.after(NHIP_MS, self.nhip)
 
     @staticmethod
     def khung(cam):
@@ -289,13 +314,20 @@ class TramGUI:
         return hinh
 
     def thoat(self, binh_thuong=True):
+        if getattr(self, "_da_thoat", False):           # Esc + SIGTERM cùng lúc: chỉ đóng 1 lần
+            return
+        self._da_thoat = True
         self.dang_dong = True
         self.q_the.put(None)
         time.sleep(0.2)
-        if getattr(self, "tram", None):
-            self.tram.dong(binh_thuong)                  # barrier đóng; tắt bình thường thì đóng phiên đo
-        sys.stdout = sys.__stdout__
-        self.root.destroy()
+        try:
+            if getattr(self, "tram", None):
+                self.tram.dong(binh_thuong)              # barrier đóng; tắt bình thường thì đóng phiên đo
+        except Exception:                                # noqa: BLE001
+            pass
+        finally:
+            sys.stdout = sys.__stdout__
+            self.root.destroy()
 
 
 def main():
@@ -315,6 +347,9 @@ def main():
     if a.toan_man_hinh:
         root.attributes("-fullscreen", True)
     app = TramGUI(root, a)
+    # systemctl stop / kill (SIGTERM): đóng trạm bình thường (barrier đóng, đóng phiên đo) thay vì chết ngang
+    # để barrier có thể còn mở. Nhịp vẽ 100 ms cho Python cơ hội chạy trình xử lý tín hiệu.
+    signal.signal(signal.SIGTERM, lambda *_: root.after(0, app.thoat))
     root.mainloop()
     sys.exit(app.ma_thoat)                               # ≠ 0 → chay_tram.sh khởi động lại
 

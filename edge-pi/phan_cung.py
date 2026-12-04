@@ -156,7 +156,9 @@ def tao_bang_thong_bao():
 
 # ================================================================== Barrier
 class BarrierThat:
-    """Servo qua gpiozero. Luôn ĐÓNG khi khởi tạo và khi tắt chương trình."""
+    """Servo qua gpiozero. Luôn ĐÓNG khi khởi tạo và khi tắt chương trình.
+    Mỗi lệnh mở/đóng tăng "thế hệ" (_the_he) trong khoá: hẹn giờ tự đóng và việc ngắt xung (detach) của lệnh cũ
+    không được đè lên lệnh mới (xe thứ 2 được cho qua đúng lúc barrier đang tự đóng sau xe thứ nhất)."""
     ten = "servo"
 
     def __init__(self):
@@ -172,28 +174,52 @@ class BarrierThat:
                                   min_pulse_width=cf.SERVO_XUNG_MIN,
                                   max_pulse_width=cf.SERVO_XUNG_MAX)
         self._hen = None
+        self._khoa = threading.Lock()
+        self._the_he = 0
         self.dong()
 
-    def _quay(self, goc):
-        self.servo.angle = goc
+    def _ngat_xung_sau(self, the_he):
         time.sleep(0.6)                       # đợi servo quay xong
-        self.servo.detach()                   # ngắt xung để servo không rung
+        with self._khoa:
+            if the_he == self._the_he:        # chưa có lệnh mới chen vào
+                self.servo.detach()           # ngắt xung để servo không rung
+
+    def _quay(self, goc):
+        """Quay tới góc bất kỳ rồi ngắt xung, có chờ (tools/thu_servo.py dùng khi chỉnh góc)."""
+        with self._khoa:
+            self._the_he += 1
+            g = self._the_he
+            self.servo.angle = goc
+        self._ngat_xung_sau(g)
 
     def mo(self):
         """Mở barrier rồi tự đóng sau BARRIER_MO_GIAY. Trả về ngay, không chờ."""
-        if self._hen:
-            self._hen.cancel()
-        self.servo.angle = cf.SERVO_GOC_MO    # gửi lệnh ngay (đây là mốc đo độ trễ)
-        threading.Thread(target=lambda: (time.sleep(0.6), self.servo.detach()), daemon=True).start()
-        self._hen = threading.Timer(cf.BARRIER_MO_GIAY, self.dong)
-        self._hen.daemon = True
-        self._hen.start()
+        with self._khoa:
+            self._the_he += 1
+            g = self._the_he
+            if self._hen:
+                self._hen.cancel()
+            self.servo.angle = cf.SERVO_GOC_MO    # gửi lệnh ngay (đây là mốc đo độ trễ)
+            # self.dong tra cứu lúc hẹn giờ chạy → vẫn đi qua bản bọc của tram_gui.py nếu có
+            self._hen = threading.Timer(cf.BARRIER_MO_GIAY, lambda: self.dong(chi_khi=g))
+            self._hen.daemon = True
+            self._hen.start()
+        threading.Thread(target=self._ngat_xung_sau, args=(g,), daemon=True).start()
 
-    def dong(self):
-        if self._hen:
-            self._hen.cancel()
-            self._hen = None
-        self._quay(cf.SERVO_GOC_DONG)
+    def dong(self, chi_khi=None):
+        """Đóng barrier (chờ servo quay xong). chi_khi: thế hệ của lệnh mở đã hẹn – đã có lệnh mới thì bỏ qua.
+        Trả về False nếu bỏ qua."""
+        with self._khoa:
+            if chi_khi is not None and chi_khi != self._the_he:
+                return False
+            self._the_he += 1
+            g = self._the_he
+            if self._hen:
+                self._hen.cancel()
+                self._hen = None
+            self.servo.angle = cf.SERVO_GOC_DONG
+        self._ngat_xung_sau(g)
+        return True
 
     def tat(self):
         try:
@@ -208,21 +234,31 @@ class BarrierGiaLap:
 
     def __init__(self):
         self._hen = None
+        self._khoa = threading.Lock()
+        self._the_he = 0
         print("[BARRIER] ĐÓNG")
 
     def mo(self):
-        if self._hen:
-            self._hen.cancel()
-        print(f"[BARRIER] MỞ (tự đóng sau {cf.BARRIER_MO_GIAY:g} s)", flush=True)
-        self._hen = threading.Timer(cf.BARRIER_MO_GIAY, self.dong)
-        self._hen.daemon = True
-        self._hen.start()
+        with self._khoa:
+            self._the_he += 1
+            g = self._the_he
+            if self._hen:
+                self._hen.cancel()
+            print(f"[BARRIER] MỞ (tự đóng sau {cf.BARRIER_MO_GIAY:g} s)", flush=True)
+            self._hen = threading.Timer(cf.BARRIER_MO_GIAY, lambda: self.dong(chi_khi=g))
+            self._hen.daemon = True
+            self._hen.start()
 
-    def dong(self):
-        if self._hen:
-            self._hen.cancel()
-            self._hen = None
+    def dong(self, chi_khi=None):
+        with self._khoa:
+            if chi_khi is not None and chi_khi != self._the_he:
+                return False
+            self._the_he += 1
+            if self._hen:
+                self._hen.cancel()
+                self._hen = None
         print("[BARRIER] ĐÓNG", flush=True)
+        return True
 
     def tat(self):
         self.dong()

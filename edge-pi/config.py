@@ -38,11 +38,23 @@ BARRIER_MO_GIAY = 5.0          # mở bao lâu rồi tự đóng
 # "vao" / "ra": trạm riêng cho từng chiều (khi sa bàn có 2 đầu đọc, chạy 2 tiến trình)
 CHIEU = "tu_dong"
 THONG_BAO_GIU_GIAY = 4.0       # giữ kết quả trên màn hình rồi quay về "MỜI QUẸT THẺ"
+# Thẻ vừa được cho qua mà quẹt lại trước khi màn hình về "MỜI QUẸT THẺ" thì bỏ qua: tránh lượt quẹt lặp
+# bị xử lý sau như chiều NGƯỢC LẠI và không tạo khoảng chết sau khi đã mời quẹt thẻ.
+CHONG_QUET_LAP_GIAY = THONG_BAO_GIU_GIAY
 FILE_DO_TRE = "do_tre.csv"     # thời gian từ lúc quẹt thẻ đến lúc lệnh mở barrier (S-11)
 
 # ------------------------------------------------------------------ chịu lỗi (chế độ --server)
 # Gọi server quá thời gian này → coi như mất mạng, quyết định cục bộ ngay (xe không phải chờ lâu).
-# Lượt đó vẫn được xếp hàng đợi và gửi bù khi có mạng. Neon "ngủ" có thể làm lượt đầu sau lúc vắng
-# bị xử lý cục bộ – chấp nhận được vì cùng quy tắc và sẽ được đối chiếu lại khi gửi bù.
-SERVER_TIMEOUT_GIAY = 5.0
+# Lượt đó vẫn được xếp hàng đợi và gửi bù khi có mạng (cùng event_id; server đã xử lý rồi thì trả
+# "ignored" và lượt lệch được ghi để hậu kiểm). Tách 2 mốc: không bắt tay được TCP/TLS sau 2 s là mất
+# mạng thật; đã kết nối thì chờ server trả lời tối đa 3 s (đủ cho Neon "thức dậy" ~0,8 s).
+# Tệ nhất 2 + 3 = 5 s trước khi chuyển sang quyết định cục bộ.
+SERVER_CONNECT_TIMEOUT_GIAY = 2.0
+SERVER_TIMEOUT_GIAY = 3.0
+# Giữ ấm cơ sở dữ liệu: Neon tự ngủ sau ~5 phút không có truy vấn và pool kết nối của server bị làm mới
+# sau 4 phút → lượt quẹt đầu tiên sau lúc vắng xe chậm thêm ~0,75 s (đo 04/12/2026). Luồng nền gọi
+# /api/ping-db mỗi GIU_AM_DB_GIAY giây, chỉ trong GIU_AM_DB_TRONG_GIAY kể từ lúc mở trạm / lượt quẹt gần
+# nhất (để trạm quên tắt qua đêm không làm Neon thức suốt, tốn giờ compute). 0 = tắt.
+GIU_AM_DB_GIAY = 60
+GIU_AM_DB_TRONG_GIAY = 1800
 

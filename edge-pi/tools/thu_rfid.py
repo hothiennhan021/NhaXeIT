@@ -9,18 +9,13 @@ UID in ra (4 byte, 8 ký tự hex in hoa) cũng là mã để nhập vào ô "M�
 (thay cho drivers/scan_card_tool.py của edge_gateway cũ).
 """
 import argparse
-import json
-import os
 import time
 
 import _goc  # noqa: F401
 import phan_cung as pc
+from luu_tru import doc_json as doc, ghi_json
 
 FILE = "the_rfid.json"
-
-
-def doc(f):
-    return json.load(open(f, encoding="utf-8")) if os.path.exists(f) else {}
 
 
 ap = argparse.ArgumentParser()
@@ -56,8 +51,7 @@ try:
             for u in [u for u, m in bang.items() if m == a.gan]:
                 del bang[u]                     # 1 cư dân chỉ giữ 1 thẻ
             bang[uid] = a.gan
-            with open(FILE, "w", encoding="utf-8") as f:
-                json.dump(bang, f, ensure_ascii=False, indent=2)
+            ghi_json(FILE, bang)                # ghi nguyên tử: trạm đang chạy đọc file cùng lúc
             print(f"→ Đã gán UID {uid} cho {a.gan} – {cu_dan[a.gan]['ten']}")
             break
 except KeyboardInterrupt:

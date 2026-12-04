@@ -61,3 +61,6 @@ offline_queue.db
 ft_log_*.txt
 tong_ket_*.txt
 bao_cao_availability_*.md
+# file JSON hỏng được cất lại / file tạm khi ghi nguyên tử (có tên, biển số cư dân)
+*.json.hong-*
+*.json.tmp-*

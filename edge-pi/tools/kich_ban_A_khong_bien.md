@@ -42,9 +42,9 @@ Cần có trong file kết quả:
 
 ## Lưu ý riêng giai đoạn A
 
-1. Không có biển → server so **khuôn mặt** với ngưỡng **80 %**; cặp đúng người thực đo chỉ 0,53–0,77 nên server
-   **có thể từ chối cả chủ xe**. Đây là quyết định đúng thủ tục của server, không phải lỗi hệ thống → vẫn tính
-   "phục vụ được". **Không** dùng kết quả cho/không cho của giai đoạn A để đánh giá độ chính xác.
-2. Khi mất mạng (L2), luồng cục bộ dùng ngưỡng 0,35 → có thể **cho qua** lượt mà server từ chối → khi gửi bù
-   có `INFO dong_bo … lệch kết quả`: dữ liệu cho phần hậu kiểm và là bằng chứng đề nghị backend sửa ngưỡng.
+1. Không có biển → server so **khuôn mặt** với ngưỡng **35 %** (cosine 0,35 – cặp đúng người thực đo 0,53–0,77)
+   → chủ xe nhìn vào camera mặt thì được cho qua (`FACE_BACKUP`). Lượt bị từ chối vì không thấy mặt vẫn tính
+   "phục vụ được" (server đã quyết định). **Không** dùng kết quả cho/không cho của giai đoạn A để đánh giá độ chính xác.
+2. Khi mất mạng (L2), luồng cục bộ cũng dùng ngưỡng 0,35 nhưng so với `vector_mau/` trên Pi (server so với vector
+   đăng ký trên web) → khi gửi bù có thể có `INFO dong_bo … lệch kết quả`: dữ liệu cho phần hậu kiểm.
 3. Số lượt ít (~20) → **không** tính Availability theo lượt ở giai đoạn này (để giai đoạn B).
