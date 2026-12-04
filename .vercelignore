@@ -1,5 +1,6 @@
 .env
 .env.*
+.github/
 .ai-workflow/
 edge-pi/
 registration-tool/
