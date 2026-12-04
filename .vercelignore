@@ -1,0 +1,11 @@
+.env
+.env.*
+.ai-workflow/
+edge-pi/
+registration-tool/
+hardware/
+docs/
+database/
+*.pdf
+*.zip
+KTHTMT_Doan.md
