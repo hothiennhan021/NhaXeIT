@@ -26,6 +26,7 @@ import argparse
 import glob
 import itertools
 import os
+import threading
 import time
 
 import cv2
@@ -47,20 +48,36 @@ def sim_km(v1, v2):
 
 
 class NhanDienKhuonMat:
-    def __init__(self, goi=GOI_MO_HINH, det_size=DET_SIZE, nguong_phat_hien=0.5):
+    def __init__(self, goi=GOI_MO_HINH, det_size=DET_SIZE, nguong_phat_hien=0.5, so_luong=None):
+        if so_luong is None:
+            try:
+                import config as _cf
+                if getattr(_cf, "SONG_SONG_AI", False):
+                    so_luong = getattr(_cf, "SO_LUONG_MOI_MO_HINH", None)
+            except Exception:
+                so_luong = None
+        if so_luong:
+            os.environ.setdefault("OMP_NUM_THREADS", str(int(so_luong)))
         from insightface.app import FaceAnalysis
+        self._khoa_chay = threading.Lock()
         self.app = FaceAnalysis(name=goi, providers=["CPUExecutionProvider"],
                                 allowed_modules=["detection", "recognition"])
         self.app.prepare(ctx_id=-1, det_size=det_size, det_thresh=nguong_phat_hien)
+        if so_luong:
+            for mod in getattr(self.app, "models", {}).values():
+                sess = getattr(mod, "session", None)
+                if sess is not None and hasattr(sess, "_sess_options"):
+                    pass
         self.app.get(np.zeros((480, 640, 3), np.uint8))       # khởi động
         self.thoi_gian_ms = 0.0
 
     def vector(self, khung):
         """Phát hiện mặt, chọn mặt lớn nhất, trả về vector 512 chiều (đã chuẩn hóa).
         Trả về None nếu không thấy mặt."""
-        s = time.perf_counter()
-        mat = self.app.get(khung)
-        self.thoi_gian_ms = (time.perf_counter() - s) * 1000
+        with self._khoa_chay:
+            s = time.perf_counter()
+            mat = self.app.get(khung)
+            self.thoi_gian_ms = (time.perf_counter() - s) * 1000
         if not mat:
             return None
         lon_nhat = max(mat, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))

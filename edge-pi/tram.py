@@ -36,7 +36,7 @@ sys.path.insert(0, os.getcwd())
 import config as cf                                   # noqa: E402
 import nhat_ky_loi as nk                              # noqa: E402
 import phan_cung as pc                                # noqa: E402
-from luu_tru import doc_json, ghi_json                # noqa: E402 – ghi nguyên tử (GUI đọc 10 lần/giây)
+from luu_tru import doc_json, ghi_json, thu_muc_ramdisk, don_vong_dem_tep  # noqa: E402
 
 FILE_THE_RFID = "the_rfid.json"
 FILE_TRONG_BAI_SERVER = "trong_bai_server.json"   # chế độ --server + chiều tu_dong: thẻ nào đang ở trong
@@ -103,9 +103,16 @@ def tao_tram_ai(cam_bien, cam_mat):
     """Import trễ: demo.py kéo theo ultralytics/insightface (mất vài giây)."""
     import demo
 
+    ram_dir = thu_muc_ramdisk("anh_tam", getattr(cf, "DUNG_RAMDISK", True))
+    if ram_dir:
+        demo.THU_MUC_ANH = ram_dir
+        print(f"[RAMDISK] Lưu vòng đệm ảnh tạm tại {ram_dir} (tmpfs trên RAM – chống mòn thẻ microSD)")
+
     def ghi_anh(duong, anh):
         try:
             demo.cv2.imwrite(duong, anh)
+            if ram_dir:
+                don_vong_dem_tep(ram_dir, getattr(cf, "SO_ANH_RAM_TOI_DA", 120))
         except Exception as e:                            # noqa: BLE001
             print(f"[ẢNH] Không ghi được {duong}: {e}", flush=True)
 
@@ -146,10 +153,75 @@ def tao_tram_ai(cam_bien, cam_mat):
     return TramAI(cam_bien, cam_mat)
 
 
+class BoDocTruocBienSo:
+    """Đọc trước suy đoán (Speculation – Lecture 3.2): khi trạm đang rảnh và camera phát hiện xe vừa tiến vào
+    vùng nhìn (ROI chuyển động rồi ổn định), chạy trước YOLO biển số và giữ kết quả trong TTL ~1,8 s.
+    Lúc người lái vươn tay quẹt thẻ RFID, kết quả đã có sẵn trong bộ nhớ đệm (0 ms suy luận trên đường găng)."""
+
+    def __init__(self, cam_bien, mo_hinh_bs, co_dang_ban):
+        self.cam = cam_bien
+        self.bs = mo_hinh_bs
+        self.dang_ban = co_dang_ban
+        self._khoa = threading.Lock()
+        self._dung = threading.Event()
+        self._dem = None                # (mono_ts, anh_bgr, kq_dict)
+        self._roi_truoc = None
+        self._vua_chuyen_dong = False
+        threading.Thread(target=self._vong_lap, daemon=True, name="doc_truoc_bs").start()
+
+    def lay(self):
+        ttl = float(getattr(cf, "DOC_TRUOC_TTL_GIAY", 1.8))
+        with self._khoa:
+            if self._dem is None:
+                return None, None
+            ts, anh, kq = self._dem
+            self._dem = None
+        if time.monotonic() - ts <= ttl and kq.get("thay_bien") and kq.get("dung_dinh_dang"):
+            return anh, kq
+        return None, None
+
+    def xoa(self):
+        with self._khoa:
+            self._dem = None
+
+    def dong(self):
+        self._dung.set()
+
+    def _vong_lap(self):
+        import cv2
+        import numpy as np
+        chu_ky = float(getattr(cf, "DOC_TRUOC_CHU_KY_GIAY", 0.25))
+        nguong = float(getattr(cf, "DOC_TRUOC_NGUONG_CHUYEN_DONG", 4.0))
+        while not self._dung.wait(chu_ky):
+            if self.dang_ban.is_set() or not getattr(self.cam, "ok", True):
+                continue
+            try:
+                anh = self.cam.chup()
+                h, w = anh.shape[:2]
+                vung = anh[int(h * 0.15): int(h * 0.85), int(w * 0.15): int(w * 0.85)]
+                nho = cv2.cvtColor(cv2.resize(vung, (160, 90)), cv2.COLOR_BGR2GRAY)
+                if self._roi_truoc is None:
+                    self._roi_truoc = nho
+                    continue
+                sai_khac = float(np.mean(cv2.absdiff(nho, self._roi_truoc)))
+                self._roi_truoc = nho
+                co_chuyen_dong = sai_khac >= nguong
+                can_chay = co_chuyen_dong or self._vua_chuyen_dong
+                self._vua_chuyen_dong = co_chuyen_dong
+                if not can_chay or self.dang_ban.is_set():
+                    continue
+                kq = self.bs.chay(anh)
+                if kq.get("thay_bien") and kq.get("dung_dinh_dang") and not self.dang_ban.is_set():
+                    with self._khoa:
+                        self._dem = (time.monotonic(), anh, kq)
+            except Exception:                             # noqa: BLE001
+                pass
+
+
 class Tram:
     def __init__(self, a):
         self.chieu = a.chieu
-        print("=== TRẠM NHÀ XE IT ===")
+        print("=== TRẠM NHÀ XE IT (V2) ===")
         self.tb = pc.tao_bang_thong_bao()
         self.tb.hien("NHÀ XE IT", "Đang khởi động...")
         self.barrier = pc.tao_barrier(a.gia_lap)            # đóng ngay khi khởi tạo
@@ -159,6 +231,12 @@ class Tram:
         self.server = None
         self.bien_server = {}          # UID → biển đăng ký do server trả về (plate_registered): gợi ý bỏ qua mặt
         self._luc_cho_qua = {}         # UID → lúc được cho qua gần nhất (chống quẹt lặp)
+        self._dang_xu_ly = threading.Event()
+        self.bo_doc_truoc = None
+        self.stage_cuoi = {}
+        self._khoa_cache_sv = threading.Lock()
+        self._cache_sv_cards = {}
+        self._cache_sv_face_thresh = 35.0
         if getattr(a, "server", False):
             import main_edge as me                               # nạp trễ: chỉ chế độ server cần requests
             self.me = me
@@ -196,11 +274,55 @@ class Tram:
         print(f"Đã chạy mồi mô hình ({(time.perf_counter() - t) * 1000:.0f} ms)")
 
         self.giam_sat = cl.GiamSat(cb, cm, self.hai_cam, self.dau_doc)
-        self.ket_noi = cl.KetNoiServer(self.server, self.me.SERVER_URL, self.me.post_gate_event) \
-            if self.server else None
+        if self.server:
+            self.nap_cache_server()
+            self.ket_noi = cl.KetNoiServer(
+                self.server,
+                self.me.SERVER_URL,
+                self.me.post_gate_event,
+                gate_id=self.gate_id,
+                lay_trang_thai_fn=self.giam_sat.trang_thai,
+                on_cache_sync=self.nap_cache_server,
+            )
+        else:
+            self.ket_noi = None
+        if getattr(cf, "DOC_TRUOC_BIEN_SO", True):
+            self.bo_doc_truoc = BoDocTruocBienSo(self.ai.cam_bien, self.ai.bs, self._dang_xu_ly)
         # Trạm sẵn sàng: nếu lần trước tiến trình chết (chay_tram.sh ghi FAILURE) thì đây là FIXED
         nk.da_sua("tien_trinh", "trạm khởi động lại xong, sẵn sàng phục vụ")
         nk.mo_phien("server" if self.server else "tại trạm")
+
+    def nap_cache_server(self):
+        """Nạp bộ nhớ đệm cư dân đã đồng bộ từ Neon (edge_cache_server.json) lên RAM để quyết định Offline tức thì."""
+        import numpy as np
+        d = doc_json(getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json"))
+        if not isinstance(d, dict) or not isinstance(d.get("cards"), dict):
+            return
+        cards_ram = {}
+        for uid, info in d["cards"].items():
+            if not isinstance(info, dict):
+                continue
+            embs = []
+            for raw_v in info.get("embeddings") or []:
+                try:
+                    arr = np.asarray(raw_v, dtype=np.float32)
+                    if arr.shape == (512,):
+                        embs.append(arr)
+                except Exception:
+                    pass
+            cards_ram[str(uid).strip().upper()] = {
+                "status": info.get("status", "active"),
+                "full_name": info.get("full_name", uid),
+                "apartment": info.get("apartment", ""),
+                "plate_number": info.get("plate_number", ""),
+                "embeddings": embs,
+            }
+        with self._khoa_cache_sv:
+            self._cache_sv_cards = cards_ram
+            try:
+                self._cache_sv_face_thresh = float(d.get("face_threshold", 35.0))
+            except (TypeError, ValueError):
+                self._cache_sv_face_thresh = 35.0
 
     def trang_thai(self):
         """Cho giao diện: ONLINE / OFFLINE (dự phòng) / thiết bị nào đang hỏng."""
@@ -264,20 +386,28 @@ class Tram:
         print(f"\n--- Quẹt thẻ UID {uid}" + (f" → mã {the}" if the != uid else "") + f" | chiều {chieu.upper()}")
         self.tb.hien("ĐANG XỬ LÝ...", "Xe vào" if chieu == "vao" else "Xe ra")
 
-        if cd is not None and cd.get("khoa"):               # S-06: thẻ bị khoá
-            kq, ly_do = "TU_CHOI", "thẻ bị khoá"
-            print(f"[{chieu.upper()}] Thẻ {the} – {cd['ten']} → TỪ CHỐI (thẻ bị khoá)")
-            dong2 = "Thẻ bị khoá"
-        else:
-            try:
-                kq = self.ai.xe_vao(the) if chieu == "vao" else self.ai.xe_ra(the)
-            except self.cl.CameraLoi as e:                   # camera đang tự mở lại
-                print(f"[CAMERA] {e}")
-                self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
-                return self._an_toan("ghi do_tre.csv", self.ghi_do_tre,
-                                     chieu, uid, the, "LOI", str(e), (time.perf_counter() - t0) * 1000, "KHONG")
-            ly_do = self.ai.ly_do_cuoi
-            dong2 = ly_do_hien(ly_do)
+        self._dang_xu_ly.set()
+        try:
+            anh_san, kq_san = self.bo_doc_truoc.lay() if self.bo_doc_truoc else (None, None)
+            if cd is not None and cd.get("khoa"):               # S-06: thẻ bị khoá
+                kq, ly_do = "TU_CHOI", "thẻ bị khoá"
+                self.stage_cuoi = {}
+                print(f"[{chieu.upper()}] Thẻ {the} – {cd['ten']} → TỪ CHỐI (thẻ bị khoá)")
+                dong2 = "Thẻ bị khoá"
+            else:
+                try:
+                    kq = (self.ai.xe_vao(the, anh_bien_san=anh_san, kq_bien_san=kq_san) if chieu == "vao"
+                          else self.ai.xe_ra(the, anh_bien_san=anh_san, kq_bien_san=kq_san))
+                    self.stage_cuoi = dict(getattr(self.ai, "stage_cuoi", {}) or {})
+                except self.cl.CameraLoi as e:                   # camera đang tự mở lại
+                    print(f"[CAMERA] {e}")
+                    self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
+                    return self._an_toan("ghi do_tre.csv", self.ghi_do_tre,
+                                         chieu, uid, the, "LOI", str(e), (time.perf_counter() - t0) * 1000, "KHONG")
+                ly_do = self.ai.ly_do_cuoi
+                dong2 = ly_do_hien(ly_do)
+        finally:
+            self._dang_xu_ly.clear()
 
         if kq in ("CHO_VAO", "CHO_RA"):
             self.barrier.mo()
@@ -289,7 +419,7 @@ class Tram:
             ms = (time.perf_counter() - t0) * 1000
             self.tb.hien("TỪ CHỐI", dong2)
         print(f"    quẹt thẻ → {'lệnh mở barrier' if kq != 'TU_CHOI' else 'quyết định'}: {ms:.0f} ms")
-        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, the, kq, ly_do, ms)
+        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, the, kq, ly_do, ms, "TAI_TRAM", self.stage_cuoi)
 
     # ------------------------------------------------------------ chế độ server + dự phòng
     def chup_an_toan(self):
@@ -305,23 +435,56 @@ class Tram:
         return (anh if anh is not None else anh_mat), (anh_mat if anh_mat is not None else anh)
 
     def quyet_dinh_cuc_bo(self, uid, tt, bang=None):
-        """MODULE DỰ PHÒNG khi mất server: cùng quy tắc với app.py (/api/gate-events) nhưng dùng
-        dữ liệu trên Pi (the_rfid.json → cu_dan.json → vector_mau). Ngưỡng mặt 0,35 (số đo thực tế)."""
+        """MODULE DỰ PHÒNG khi mất server: ưu tiên bộ nhớ đệm đã đồng bộ tự động từ Neon (edge_cache_server.json),
+        nếu thẻ chưa có trong bộ đệm đồng bộ thì rơi về dữ liệu cục bộ (the_rfid.json → cu_dan.json → vector_mau)."""
         from khuon_mat import sim_km
+        uid_hoa = str(uid).strip().upper()
+
+        with self._khoa_cache_sv:
+            cd_sv = self._cache_sv_cards.get(uid_hoa)
+            nguong_km_pct = self._cache_sv_face_thresh
+
+        if cd_sv is not None:
+            ten_cd = cd_sv["full_name"]
+            can_ho = cd_sv.get("apartment") or ""
+            if cd_sv.get("status") != "active":
+                return {"result": "DENIED", "reason": "Thẻ đang bị khóa (cục bộ)", "user": ten_cd, "apartment": can_ho}
+            sim_bs_val = self.me.ty_le_bien(cd_sv.get("plate_number"), tt["plate"])
+            if sim_bs_val >= self.me.NGUONG_BIEN_SERVER:
+                return {"result": "ALLOWED", "reason": "Biển số khớp (cache biên)", "user": ten_cd,
+                        "apartment": can_ho, "sim_bs": sim_bs_val, "auth": "OFFLINE_CACHE"}
+            v = tt["face_vec"]
+            if v is None and tt.get("anh_mat") is not None:
+                tt["face_vec"] = v = self.ai.km.vector(tt["anh_mat"])
+                if "stage_ms" in tt:
+                    tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
+            embs = cd_sv.get("embeddings") or []
+            if v is not None and embs:
+                s = max(sim_km(v, mau) for mau in embs)
+                if s * 100.0 >= nguong_km_pct:
+                    return {"result": "ALLOWED", "reason": f"Khuôn mặt khớp (cache biên, {s * 100:.1f}%)",
+                            "user": ten_cd, "apartment": can_ho, "sim_bs": sim_bs_val,
+                            "sim_km": round(s * 100.0, 2), "auth": "OFFLINE_CACHE"}
+                return {"result": "DENIED", "reason": f"Biển số lệch ({sim_bs_val}%) & khuôn mặt không khớp ({s * 100:.1f}%)"}
+            return {"result": "DENIED", "reason": f"Biển số không khớp ({sim_bs_val}%) và thiếu dữ liệu mặt"}
+
+        # Dự phòng cấp 2: dữ liệu gán tĩnh trên Pi (khi chưa từng kết nối server)
         self.ai.nap_lai_cu_dan()
-        ma = (bang if bang is not None else self._bang_the_rfid()).get(str(uid).strip().upper())
+        ma = (bang if bang is not None else self._bang_the_rfid()).get(uid_hoa)
         cd = self.ai.cu_dan.get(ma) if ma else None
         if cd is None:
             return {"result": "DENIED", "reason": "Thẻ không hợp lệ (cục bộ)"}
         if cd.get("khoa"):
             return {"result": "DENIED", "reason": "Thẻ đang bị khóa (cục bộ)", "user": cd["ten"]}
-        sim_bs = self.me.ty_le_bien(cd.get("bien_so"), tt["plate"])     # cùng công thức với server
+        sim_bs = self.me.ty_le_bien(cd.get("bien_so"), tt["plate"])     # cùng công thức Levenshtein với server
         if sim_bs >= self.me.NGUONG_BIEN_SERVER:
             return {"result": "ALLOWED", "reason": "Biển số khớp (cục bộ)", "user": cd["ten"],
                     "sim_bs": sim_bs, "auth": "OFFLINE_CACHE"}
         v = tt["face_vec"]
         if v is None and tt.get("anh_mat") is not None:        # server mode chưa lấy mặt (biển rõ) → lấy bù & lưu vào tt
             tt["face_vec"] = v = self.ai.km.vector(tt["anh_mat"])
+            if "stage_ms" in tt:
+                tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
         mau = self.ai.mau.get(ma)
         if v is not None and mau is not None:
             s = sim_km(v, mau)
@@ -333,9 +496,14 @@ class Tram:
 
     def goi_y_bien(self, uid, ma):
         """Biển đăng ký của thẻ để đoán server có khớp biển không (bỏ qua tính mặt khi chắc khớp).
-        Ưu tiên biển server trả về ở lượt trước (đúng dữ liệu web), không có thì lấy cu_dan.json."""
-        if uid in self.bien_server:
-            return self.bien_server[uid]
+        Ưu tiên biển server trả về / đồng bộ trong cache biên, không có thì lấy cu_dan.json."""
+        uid_hoa = str(uid).strip().upper()
+        if uid_hoa in self.bien_server:
+            return self.bien_server[uid_hoa]
+        with self._khoa_cache_sv:
+            cd_sv = self._cache_sv_cards.get(uid_hoa)
+        if cd_sv and cd_sv.get("plate_number"):
+            return cd_sv["plate_number"]
         if ma:
             self.ai.nap_lai_cu_dan()
             return (self.ai.cu_dan.get(ma) or {}).get("bien_so")
@@ -358,49 +526,78 @@ class Tram:
         huong = "IN" if chieu == "vao" else "OUT"
         bang = bang if bang is not None else self._bang_the_rfid()
         ten_the = bang.get(uid, "")
+        if not ten_the:
+            with self._khoa_cache_sv:
+                ten_the = (self._cache_sv_cards.get(uid) or {}).get("full_name", "")
         print(f"\n--- Quẹt thẻ UID {uid}" + (f" ({ten_the})" if ten_the else "") + f" | chiều {chieu.upper()} | server")
         self.tb.hien("ĐANG XỬ LÝ...", ("Xe vào" if chieu == "vao" else "Xe ra")
                      + (" · đang hỏi server" if self.ket_noi.online else " · OFFLINE"))
 
-        anh, anh_mat = self.chup_an_toan()
-        if anh is None:                                      # cả 2 camera hỏng: không che giấu được
-            self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
-            return self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, "LOI",
-                                 "cả 2 camera hỏng", (time.perf_counter() - t0) * 1000, "KHONG")
-        tt = self.me.thu_thap(anh, anh_mat, self.ai.bs, self.ai.km, self.goi_y_bien(uid, ten_the))
-        tt["anh_mat"] = anh_mat
-        payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
+        self._dang_xu_ly.set()
+        try:
+            with self.ket_noi.uu_tien_cong():
+                anh_san, kq_san = self.bo_doc_truoc.lay() if self.bo_doc_truoc else (None, None)
+                t_chup = time.perf_counter()
+                anh, anh_mat = self.chup_an_toan()
+                chup_ms = (time.perf_counter() - t_chup) * 1000
+                if anh is None and anh_san is not None:
+                    anh = anh_mat = anh_san
+                if anh is None:                                      # cả 2 camera hỏng: không che giấu được
+                    self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
+                    return self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, "LOI",
+                                         "cả 2 camera hỏng", (time.perf_counter() - t0) * 1000, "KHONG")
+                tt = self.me.thu_thap(
+                    anh_san if kq_san is not None else anh,
+                    anh_mat,
+                    self.ai.bs,
+                    self.ai.km,
+                    self.goi_y_bien(uid, ten_the),
+                    kq_bien_san=kq_san,
+                    pool_ai=getattr(self.ai, "_pool_ai", None),
+                )
+                tt["anh_mat"] = anh_mat
+                payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
 
-        data = None
-        if self.ket_noi.online:
-            try:
-                data = self.goi_server(uid, payload)
-                # Đoán "chắc khớp biển" sai (biển đăng ký trên web đổi / đọc nhầm thành biển hợp lệ khác) → server
-                # từ chối vì lệch biển mà chưa có mặt: lấy mặt rồi gửi lại 1 lần (lượt mới, event_id mới)
-                if (tt.get("bo_mat") and data.get("result") == "DENIED" and not data.get("face_used")
-                        and "plate_registered" in data and data.get("status") != "ignored"):
-                    print("[FACE]  Server báo lệch biển và chưa có mặt → lấy vector mặt, gửi lại")
-                    tt["face_vec"] = self.ai.km.vector(anh_mat)
-                    if tt["face_vec"] is not None:
-                        payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
-                        data = self.goi_server(uid, payload)
-            except PermissionError as e:
-                print(f"[ERROR] {e}")
-                self.tb.hien("LỖI HỆ THỐNG", "Sai khoá thiết bị – liên hệ bảo vệ")
-                return self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, "LOI",
-                                     "sai key", (time.perf_counter() - t0) * 1000, "KHONG")
-            except self.me.requests.exceptions.RequestException as e:
-                ma = getattr(getattr(e, "response", None), "status_code", None)
-                ly_do = e.__class__.__name__ + (f" HTTP {ma}" if ma else "")
-                print(f"[NET] Không gọi được server ({ly_do}) → quyết định cục bộ")
-                self.ket_noi.danh_dau_mat_mang(ly_do)
                 data = None
-        if data is not None:
-            auth = "FACE_BACKUP" if data.get("face_used") else "ALPR_PRIMARY"
-        else:
-            data = self.quyet_dinh_cuc_bo(uid, tt, bang)
-            print(f"[CỤC BỘ] {data['result']} | {data['reason']}")
-            auth = "OFFLINE_CACHE"
+                mang_ms = 0.0
+                if self.ket_noi.online:
+                    t_mang = time.perf_counter()
+                    try:
+                        data = self.goi_server(uid, payload)
+                        if (tt.get("bo_mat") and data.get("result") == "DENIED" and not data.get("face_used")
+                                and "plate_registered" in data and data.get("status") != "ignored"):
+                            print("[FACE]  Server báo lệch biển và chưa có mặt → lấy vector mặt, gửi lại")
+                            tt["face_vec"] = self.ai.km.vector(anh_mat)
+                            tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
+                            if tt["face_vec"] is not None:
+                                payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
+                                data = self.goi_server(uid, payload)
+                        mang_ms = (time.perf_counter() - t_mang) * 1000
+                    except PermissionError as e:
+                        print(f"[ERROR] {e}")
+                        self.tb.hien("LỖI HỆ THỐNG", "Sai khoá thiết bị – liên hệ bảo vệ")
+                        return self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, "LOI",
+                                             "sai key", (time.perf_counter() - t0) * 1000, "KHONG")
+                    except self.me.requests.exceptions.RequestException as e:
+                        mang_ms = (time.perf_counter() - t_mang) * 1000
+                        ma = getattr(getattr(e, "response", None), "status_code", None)
+                        ly_do = e.__class__.__name__ + (f" HTTP {ma}" if ma else "")
+                        print(f"[NET] Không gọi được server ({ly_do}) → quyết định cục bộ")
+                        self.ket_noi.danh_dau_mat_mang(ly_do)
+                        data = None
+                if data is not None:
+                    auth = "FACE_BACKUP" if data.get("face_used") else "ALPR_PRIMARY"
+                else:
+                    data = self.quyet_dinh_cuc_bo(uid, tt, bang)
+                    print(f"[CỤC BỘ] {data['result']} | {data['reason']}")
+                    auth = "OFFLINE_CACHE"
+        finally:
+            self._dang_xu_ly.clear()
+
+        st = dict(tt.get("stage_ms") or {})
+        st["chup_ms"] = round(chup_ms, 1)
+        st["mang_ms"] = round(mang_ms, 1)
+        self.stage_cuoi = st
 
         nhan = " (DỰ PHÒNG)" if auth != "ALPR_PRIMARY" else ""
         if data["result"] == "ALLOWED":
@@ -418,8 +615,7 @@ class Tram:
                          data["reason"] or "Server từ chối")
         print(f"    quẹt thẻ → {'lệnh mở barrier' if kq != 'TU_CHOI' else 'quyết định'}: {ms:.0f} ms [{auth}]")
 
-        # ---- sổ sách: làm SAU khi barrier đã mở (ghi SQLite/JSON/CSV trên thẻ nhớ ~10–50 ms không nằm trên
-        # đường găng), lỗi ghi không làm đổi kết quả lượt này
+        # ---- sổ sách: làm SAU khi barrier đã mở
         if auth == "OFFLINE_CACHE":
             if payload.get("face_embedding") is None and tt.get("face_vec") is not None:
                 payload["face_embedding"] = tt["face_vec"].tolist()
@@ -430,12 +626,15 @@ class Tram:
             else:
                 trong.pop(uid, None)
             self._an_toan(f"ghi {FILE_TRONG_BAI_SERVER}", ghi_json, FILE_TRONG_BAI_SERVER, trong)
-        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, kq, data["reason"], ms, auth)
+        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, kq, data["reason"], ms, auth, st)
 
-    COT_DO_TRE = ["thoi_gian", "chieu", "uid", "the", "ket_qua", "ly_do", "ms_quet_den_barrier", "auth_method"]
+    COT_DO_TRE = [
+        "thoi_gian", "chieu", "uid", "the", "ket_qua", "ly_do", "ms_quet_den_barrier", "auth_method",
+        "chup_ms", "bien_ms", "ky_tu_ms", "mat_ms", "mang_ms", "spec_hit",
+    ]
 
     @classmethod
-    def ghi_do_tre(cls, chieu, uid, the, kq, ly_do, ms, auth="TAI_TRAM"):
+    def ghi_do_tre(cls, chieu, uid, the, kq, ly_do, ms, auth="TAI_TRAM", stage=None):
         """auth_method: ALPR_PRIMARY (biển số) / FACE_BACKUP (mặt) / OFFLINE_CACHE (mất server)
         / TAI_TRAM (chế độ trạm tự quyết) / KHONG (không phục vụ được – tính vào Availability theo lượt)."""
         if os.path.exists(cf.FILE_DO_TRE):
@@ -444,11 +643,17 @@ class Tram:
             if dong_dau != cls.COT_DO_TRE:                            # đóng file trước khi đổi tên (an toàn cả trên Windows)
                 os.replace(cf.FILE_DO_TRE, cf.FILE_DO_TRE.replace(".csv", f"_cu_{int(time.time())}.csv"))
         moi = not os.path.exists(cf.FILE_DO_TRE)
+        st = stage or {}
         with open(cf.FILE_DO_TRE, "a", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             if moi:
                 w.writerow(cls.COT_DO_TRE)
-            w.writerow([datetime.now().isoformat(timespec="seconds"), chieu, uid, the, kq, ly_do, round(ms), auth])
+            w.writerow([
+                datetime.now().isoformat(timespec="seconds"),
+                chieu, uid, the, kq, ly_do, round(ms), auth,
+                st.get("chup_ms", ""), st.get("bien_ms", ""), st.get("ky_tu_ms", ""),
+                st.get("mat_ms", ""), st.get("mang_ms", ""), st.get("spec_hit", ""),
+            ])
 
     # ------------------------------------------------------------ vòng lặp
     def chay(self):
@@ -474,8 +679,8 @@ class Tram:
             ve_cho_luc = time.time() + cf.THONG_BAO_GIU_GIAY
 
     def dong(self, binh_thuong=True):
-        # Dừng giám sát & gửi bù TRƯỚC khi đóng phiên và tắt thiết bị (không ghi nhầm FAILURE lúc đang tắt)
-        for dv in (getattr(self, "giam_sat", None), getattr(self, "ket_noi", None)):
+        # Dừng bộ đọc trước, giám sát & gửi bù TRƯỚC khi đóng phiên và tắt thiết bị (không ghi nhầm FAILURE lúc đang tắt)
+        for dv in (getattr(self, "bo_doc_truoc", None), getattr(self, "giam_sat", None), getattr(self, "ket_noi", None)):
             if dv is not None and hasattr(dv, "dong"):
                 try:
                     dv.dong()

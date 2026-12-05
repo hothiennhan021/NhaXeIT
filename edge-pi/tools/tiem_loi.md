@@ -27,7 +27,7 @@ python tools/thu_rfid.py --xem          # 2 thẻ đã gán
 which nft iptables                      # có ít nhất 1 lệnh để chặn mạng (L2)
 ```
 
-`thiet_bi.env` có `DEVICE_API_KEY`; `the_rfid.json` + `cu_dan.json` khớp dữ liệu trên web (dùng khi mất mạng).
+`thiet_bi.env` có `DEVICE_API_KEY`. Ở bản `Release V2`, ngay khi trạm kết nối được server lần đầu, bộ nhớ đệm `edge_cache_server.json` tự động đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector khuôn mặt 512 chiều từ Neon qua `ETag` (`the_rfid.json` + `cu_dan.json` chỉ đóng vai trò dự phòng cấp 2 nếu trạm chưa từng kết nối server).
 
 ## 3. Chạy trạm (mỗi buổi = 1 phiên)
 
@@ -84,7 +84,8 @@ python tools/calculate_availability.py --ds                 # danh sách phiên 
 python tools/calculate_availability.py --phien 1 --md       # riêng giai đoạn A
 python tools/calculate_availability.py --phien 2 --md       # riêng giai đoạn B
 python tools/calculate_availability.py --phien all --md     # gộp cả 2 giai đoạn
-python tools/tong_ket.py --nguong 1500                      # độ trễ S-11
+python tools/tong_ket.py --nguong 1500                      # độ trễ S-11 + bảng % exe time từng khâu
+python tools/danh_gia_v2.py --md bao_cao_v1_v2.md           # kiểm chứng V-Model & bảng đối sánh chuẩn hóa M1 vs M2
 ```
 
 Lấy về laptop (PowerShell):
@@ -101,6 +102,4 @@ scp "piregface@CrZuy7007.local:~/nhaxe_it/{ft_log.db,do_tre.csv,bao_cao_availabi
 - Mô hình nối tiếp: 1 thành phần FAILURE = cả trạm ngừng; MASKED_FAULT có TTR = 0.
 - Thời điểm lỗi camera lấy theo khung hình cuối cùng (trễ phát hiện ≤ 2 s); mất mạng phát hiện ≤ ~9 s
   (ping 5 s + timeout 4 s) hoặc ngay khi 1 lượt gọi server thất bại (≤ 5 s: kết nối 2 s + đọc 3 s).
-- Lượt mất mạng: server và cục bộ cùng ngưỡng mặt 0,35 (server `FACE_THRESHOLD = 35`), nhưng dữ liệu khác nhau
-  (vector mẫu trên web ↔ `vector_mau/` trên Pi) → các lượt `INFO dong_bo … lệch kết quả` là dữ liệu cho bước 7
-  (hậu kiểm) của bài giảng. Lượt server trả lỗi cố định khi gửi bù được ghi `INFO dong_bo … bỏ khỏi hàng đợi`.
+- Lượt mất mạng: ở bản V2, trạm tự đồng bộ hồ sơ và vector 512 chiều từ Neon về `edge_cache_server.json` (cùng ngưỡng mặt `35%` và công thức Levenshtein `85%`). Trường hợp quản trị viên khóa thẻ hoặc đổi biển số trên Web đúng vào khoảng thời gian trạm đang đứt mạng, kết quả cục bộ có thể khác kết quả server khi gửi bù → các lượt `INFO dong_bo … lệch kết quả` được ghi vào nhật ký và đẩy tự động lên mục **Cần hậu kiểm** trên giao diện Web Admin (Bước 6–7 của Lecture 4). Lượt server trả lỗi cố định khi gửi bù được đánh dấu `da_gui=2` để không chặn hàng đợi.

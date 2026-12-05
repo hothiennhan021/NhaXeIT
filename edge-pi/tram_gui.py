@@ -91,7 +91,10 @@ class TramGUI:
         self._luc_tt, self.loi_khoi_dong, self.ma_thoat = 0.0, False, 0
         self.o_thiet_bi = tk.Label(phai, text="", fg="#888", bg=NEN, justify="left",
                                    font=("DejaVu Sans", 9))
-        self.o_thiet_bi.pack(anchor="w", pady=(0, 10))
+        self.o_thiet_bi.pack(anchor="w", pady=(0, 4))
+        self.o_profile = tk.Label(phai, text="", fg="#7dd3fc", bg=NEN, justify="left", wraplength=320,
+                                  font=("DejaVu Sans Mono", 8))
+        self.o_profile.pack(anchor="w", pady=(0, 8))
 
         # --- quẹt thẻ ảo
         tk.Label(phai, text="Quẹt thẻ ảo (mã cư dân hoặc UID):", fg=CHU, bg=NEN).pack(anchor="w")
@@ -298,6 +301,15 @@ class TramGUI:
             dong.append("✖ Đầu đọc thẻ hỏng – dùng nút quẹt thẻ ảo")
             mau = "#8b0000"
         self.o_trang_thai.configure(text="\n".join(dong), bg=mau)
+        st = getattr(self.tram, "stage_cuoi", None) or {}
+        muc = [("Chụp", st.get("chup_ms")), ("Biển", st.get("bien_ms")),
+               ("OCR", st.get("ky_tu_ms")), ("Mặt", st.get("mat_ms")), ("Mạng", st.get("mang_ms"))]
+        co_so = [(ten, float(v)) for ten, v in muc if v not in (None, "") and float(v) > 0]
+        tong_st = sum(v for _, v in co_so)
+        if tong_st > 0:
+            phan_tram = " · ".join(f"{ten} {v / tong_st * 100:.0f}%" for ten, v in co_so)
+            nhan_sp = " [ĐỌC TRƯỚC]" if st.get("spec_hit") else ""
+            self.o_profile.configure(text=f"% exe: {phan_tram}{nhan_sp}")
 
     @staticmethod
     def ve(o, anh, rong, cao, nhan):

@@ -15,7 +15,7 @@ Xem mẫu tại `.env.example`:
 
 ## Điều kiện trước khi triển khai
 
-Với cơ sở dữ liệu Neon hiện có, chạy [migration `database/migrate_002_indexes.sql`](../database/migrate_002_indexes.sql) trên cơ sở dữ liệu mà backend sử dụng trước khi triển khai `backend/app.py` đã cập nhật. Migration tạo các chỉ mục cho tra cứu thẻ theo `UPPER(TRIM(uid_rfid))` và tra cứu vector khuôn mặt theo `face_embeddings(user_id)`.
+Với cơ sở dữ liệu Neon hiện có, chạy [migration `database/migrate_002_indexes.sql`](../database/migrate_002_indexes.sql) và [migration `database/migrate_003_v2_telemetry.sql`](../database/migrate_003_v2_telemetry.sql) trên cơ sở dữ liệu mà backend sử dụng trước khi triển khai `backend/app.py` (riêng bảng `edge_telemetry` cũng được `app.py` tự khởi tạo bằng `CREATE TABLE IF NOT EXISTS` ngay khi nhận nhịp tim đầu tiên). Migration tạo các chỉ mục cho tra cứu thẻ theo `UPPER(TRIM(uid_rfid))`, tra cứu vector khuôn mặt theo `face_embeddings(user_id)` và bảng lưu Telemetry chịu lỗi của trạm biên.
 
 Trước khi triển khai `backend/app.py` đã cập nhật, kiểm tra các UID RFID cũ trên cùng cơ sở dữ liệu. Truy vấn đầu liệt kê các UID khác với dạng chuẩn hóa. Truy vấn thứ hai phát hiện các UID trùng nhau sau khi bỏ khoảng trắng ở hai đầu và chuyển thành chữ hoa.
 
@@ -25,6 +25,19 @@ SELECT UPPER(TRIM(uid_rfid)) AS uid_norm, COUNT(*) FROM cards GROUP BY 1 HAVING 
 ```
 
 Xử lý mọi trường hợp trùng UID do khác biệt chữ hoa, chữ thường hoặc khoảng trắng trước khi triển khai. Chạy lại truy vấn thứ hai để xác nhận kết quả rỗng.
+
+## Các nhóm API chính (Release V2)
+
+| Endpoint | Quyền | Chức năng |
+|---|---|---|
+| `POST /api/gate-events` | `X-Api-Key` | Xử lý lượt xe vào/ra chống trùng `event_id`; so khớp biển số bằng **Levenshtein** (`≥ 85%`) và dự phòng Cosine `pgvector` (`≥ FACE_THRESHOLD`) trong 2 truy vấn gộp CTE. |
+| `GET /api/edge/cache-sync` | `X-Api-Key` | Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector 512 chiều xuống trạm biên bằng `ETag` (`HTTP 304` tốn 0 byte khi không đổi; chỉ gửi delta `inside_uids` khi hồ sơ không đổi). |
+| `POST /api/edge/heartbeat` | `X-Api-Key` | Nhận trạng thái phần cứng, hàng đợi Offline, `MTTF`, `MTTR`, `Availability (%)`, `% exe time` và danh sách cảnh báo hậu kiểm từ trạm Pi. |
+| `GET /api/ping-db` | `X-Api-Key` | Giữ ấm kết nối Neon PostgreSQL mỗi 60 s trong lúc trạm đang hoạt động. |
+| `GET /api/dashboard/stats` | `X-Admin-Key` | Thống kê tổng quan bãi xe, số thẻ bị khóa, nhật ký mới nhất và dữ liệu `edge_gates` từ bảng `edge_telemetry`. |
+| `PATCH /api/cards/{card_id}/status` | `X-Admin-Key` | Khóa khẩn cấp hoặc mở khóa lại thẻ RFID (`active`, `locked`, `lost`) mà không xóa lịch sử cư dân. |
+| `PATCH /api/vehicles/{vehicle_id}/inside-state` | `X-Admin-Key` | Điều chỉnh cờ `is_inside` để gỡ kẹt trạng thái xe đang trong bãi / bên ngoài. |
+| `POST /api/register-parking`, `PUT/DELETE /api/residents/{id}` | `X-Admin-Key` | Đăng ký mới, chỉnh sửa thông tin, cập nhật FaceID và hủy đăng ký cư dân. |
 
 ## Tối ưu độ trễ khi deploy Vercel + Neon
 - **Đặt cùng region:** Vào Vercel → *Project Settings → Functions → Region*, chọn cùng khu vực với Neon (ví dụ **`sin1`** Singapore nếu Neon đặt ở **`aws-ap-southeast-1`**). Nếu để mặc định `iad1` (Mỹ), mỗi lượt truy vấn DB phải đi vòng qua Thái Bình Dương gây trễ thêm ~150–250 ms/round-trip.

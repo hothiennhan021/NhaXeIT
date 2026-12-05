@@ -113,3 +113,18 @@ CREATE INDEX IF NOT EXISTS idx_cards_user ON cards(user_id);
 CREATE INDEX IF NOT EXISTS idx_vehicles_card ON vehicles(card_id);
 CREATE INDEX IF NOT EXISTS idx_vehicles_user ON vehicles(user_id);
 CREATE INDEX IF NOT EXISTS idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
+
+-- 10. Bảng EDGE_TELEMETRY: lưu trạng thái sức khỏe, MTTF/MTTR/Availability và cảnh báo hậu kiểm từ trạm biên (Release V2)
+CREATE TABLE IF NOT EXISTS edge_telemetry (
+    gate_id INT PRIMARY KEY,
+    updated_at DOUBLE PRECISION NOT NULL,
+    online_mode VARCHAR(20) NOT NULL DEFAULT 'ONLINE',
+    queue_depth INT NOT NULL DEFAULT 0,
+    masked_faults INT NOT NULL DEFAULT 0,
+    failures INT NOT NULL DEFAULT 0,
+    mttf_s DOUBLE PRECISION,
+    mttr_s DOUBLE PRECISION,
+    availability_pct DOUBLE PRECISION,
+    service_availability_pct DOUBLE PRECISION,
+    detail_json TEXT
+);

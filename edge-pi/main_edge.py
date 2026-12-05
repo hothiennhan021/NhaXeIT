@@ -33,7 +33,6 @@ Ghi chú:
   - Ngưỡng khuôn mặt ở server là 35 % (FACE_THRESHOLD, cosine 0,35) – khớp trạm.
   - sim_bs / sim_km server trả về theo thang 0–100.
 """
-import difflib
 import os
 import sys
 import time
@@ -46,7 +45,7 @@ import requests                                          # noqa: E402
 
 import config as cf                                      # noqa: E402
 import phan_cung as pc                                   # noqa: E402
-from nhan_dien_bien_so import NhanDienBienSo, CameraNen  # noqa: E402
+from nhan_dien_bien_so import NhanDienBienSo, CameraNen, sim_bs  # noqa: E402
 from tram import chon_cam_mat, ten_cam                   # noqa: E402
 from khuon_mat import NhanDienKhuonMat                   # noqa: E402
 
@@ -123,9 +122,9 @@ def chuan_bien(b):
 
 
 def ty_le_bien(a, b):
-    """sim_bs theo đúng công thức của server (app.py): difflib ratio, thang 0–100."""
+    """sim_bs theo đúng khoảng cách chỉnh sửa Levenshtein (thang 0–100), đồng nhất với app.py & công thức 4.1."""
     a, b = chuan_bien(a), chuan_bien(b)
-    return round(difflib.SequenceMatcher(None, a, b).ratio() * 100, 2) if a and b else 0.0
+    return round(sim_bs(a, b) * 100.0, 2) if a and b else 0.0
 
 
 def bien_chac_khop(kq, bien_goi_y=None):
@@ -138,40 +137,86 @@ def bien_chac_khop(kq, bien_goi_y=None):
     return kq.get("tin_cay_bien", 0.0) >= PLATE_CONF_MIN
 
 
-def thu_thap(frame, frame_face, plate_model, face_model, bien_goi_y=None):
+def thu_thap(frame, frame_face, plate_model, face_model, bien_goi_y=None, kq_bien_san=None, pool_ai=None):
     """Đọc biển số; chưa chắc server khớp biển (bien_chac_khop) thì lấy thêm vector mặt.
-    bien_goi_y: biển đăng ký của thẻ (server trả về ở lượt trước hoặc cu_dan.json), None nếu chưa biết.
+    - kq_bien_san: kết quả đọc trước suy đoán (Speculation) còn hạn TTL → bỏ qua chạy lại YOLO biển số (0 ms).
+    - pool_ai: khi chưa biết bien_goi_y và chưa có kq_bien_san, chạy song song biển số + khuôn mặt trên 4 nhân Cortex-A72.
     AI 1 (biển số) lỗi → coi như không thấy biển, AI 2 (khuôn mặt) làm thay (che giấu lỗi)."""
     plate_number, plate_conf = "", 0.0
-    try:
-        kq = plate_model.chay(frame) if frame is not None else {}
-    except Exception as e:                                # noqa: BLE001
-        print(f"[PLATE] Lỗi mô hình biển số: {e} → chuyển sang khuôn mặt")
+    spec_hit = kq_bien_san is not None
+    face_vec = None
+    mat_ms = 0.0
+
+    def _chay_bien():
+        if kq_bien_san is not None:
+            return kq_bien_san
         try:
-            import nhat_ky_loi as nk
-            nk.ghi("ai_bien_so", "MASKED_FAULT", f"lỗi mô hình: {e} → dùng khuôn mặt")
-            nk.da_sua("ai_bien_so", "lượt sau chạy lại bình thường")
-        except Exception:                                 # noqa: BLE001
-            pass
-        kq = {}
+            return plate_model.chay(frame) if frame is not None else {}
+        except Exception as e:                                # noqa: BLE001
+            print(f"[PLATE] Lỗi mô hình biển số: {e} → chuyển sang khuôn mặt")
+            try:
+                import nhat_ky_loi as nk
+                nk.ghi("ai_bien_so", "MASKED_FAULT", f"lỗi mô hình: {e} → dùng khuôn mặt")
+                nk.da_sua("ai_bien_so", "lượt sau chạy lại bình thường")
+            except Exception:                                 # noqa: BLE001
+                pass
+            return {}
+
+    chay_song_song = (
+        kq_bien_san is None
+        and pool_ai is not None
+        and getattr(cf, "SONG_SONG_AI", True)
+        and not bien_goi_y
+        and frame is not None
+        and frame_face is not None
+    )
+
+    if chay_song_song:
+        fut_b = pool_ai.submit(_chay_bien)
+        fut_m = pool_ai.submit(face_model.vector, frame_face)
+        kq = fut_b.result()
+        face_vec = fut_m.result()
+        mat_ms = float(getattr(face_model, "thoi_gian_ms", 0.0))
+        bo_mat = False
+    else:
+        kq = _chay_bien()
+        bo_mat = bien_chac_khop(kq, bien_goi_y)
+        if not bo_mat and frame_face is not None:
+            print("[FACE]  Chưa chắc khớp biển → lấy vector mặt...")
+            face_vec = face_model.vector(frame_face)
+            mat_ms = float(getattr(face_model, "thoi_gian_ms", 0.0))
+
     if kq.get("thay_bien"):
         plate_number = kq["bien_so"]
         plate_conf = kq["tin_cay_bien"]
-        print(f"[PLATE] '{plate_number}'  conf={plate_conf * 100:.1f}%  "
-              f"({kq.get('phat_hien_bien_ms', 0):.0f}+{kq.get('nhan_dang_ky_tu_ms', 0):.0f} ms)")
+        if spec_hit:
+            print(f"[PLATE] '{plate_number}'  conf={plate_conf * 100:.1f}%  (0 ms – ĐỌC TRƯỚC SUY ĐOÁN)")
+        else:
+            print(f"[PLATE] '{plate_number}'  conf={plate_conf * 100:.1f}%  "
+                  f"({kq.get('phat_hien_bien_ms', 0):.0f}+{kq.get('nhan_dang_ky_tu_ms', 0):.0f} ms)")
     else:
         print("[PLATE] Không thấy biển")
 
-    face_vec = None
-    bo_mat = bien_chac_khop(kq, bien_goi_y)
     if not bo_mat and frame_face is not None:
-        print("[FACE]  Chưa chắc khớp biển → lấy vector mặt...")
-        face_vec = face_model.vector(frame_face)
         if face_vec is not None:
-            print(f"[FACE]  Vector {len(face_vec)} chiều  {face_model.thoi_gian_ms:.0f} ms")
+            print(f"[FACE]  Vector {len(face_vec)} chiều  {mat_ms:.0f} ms"
+                  + (" (song song)" if chay_song_song else ""))
         else:
             print("[FACE]  Không thấy mặt")
-    return {"plate": plate_number, "plate_conf": plate_conf, "face_vec": face_vec, "bo_mat": bo_mat}
+
+    stage_ms = {
+        "bien_ms": 0.0 if spec_hit else round(float(kq.get("phat_hien_bien_ms", 0.0)), 1),
+        "ky_tu_ms": 0.0 if spec_hit else round(float(kq.get("nhan_dang_ky_tu_ms", 0.0)), 1),
+        "mat_ms": round(mat_ms, 1),
+        "spec_hit": int(spec_hit),
+    }
+    return {
+        "plate": plate_number,
+        "plate_conf": plate_conf,
+        "face_vec": face_vec,
+        "bo_mat": bo_mat,
+        "stage_ms": stage_ms,
+    }
 
 
 def tao_payload(uid_rfid, direction, gate_id, tt):

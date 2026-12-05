@@ -20,7 +20,6 @@ import time
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
 
 MO_HINH_BIEN = "models/bien_so_yolo26n_ncnn_model"
 MO_HINH_KY_TU = "models/ky_tu_yolov10n_ncnn_model"
@@ -44,7 +43,7 @@ class CameraNen:
     luôn mới. Khi cần ảnh mới giải mã đúng 1 khung (retrieve, ~10-20 ms).
     Giải mã liên tục 1280x720 ở luồng nền làm 2 mô hình chậm thêm ~60-100 ms mỗi cái
     (đo trên Pi 4 ngày 19/11/2026), nên chỉ giải mã khi thật sự cần."""
-    def __init__(self, chi_so=0):
+    def __init__(self, chi_so=0, doi_giay=3.0):
         self.cap = cv2.VideoCapture(chi_so, cv2.CAP_V4L2)
         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)     # C270: tối đa 1280x720
@@ -57,7 +56,19 @@ class CameraNen:
         self.luc_khung = 0.0                # lúc grab thành công gần nhất (giám sát camera treo/rút)
         self.khoa = threading.Lock()
         threading.Thread(target=self._doc, daemon=True).start()
-        time.sleep(3)                       # đợi camera tự chỉnh sáng
+        doi_giay = max(0.05, float(doi_giay))
+        if doi_giay >= 2.0:
+            time.sleep(doi_giay)            # khởi động lạnh: đợi camera tự chỉnh sáng đầy đủ
+        else:
+            # Mở lại nóng (CameraTuPhucHoi): cảm biến giữ phơi sáng nhanh, thoát sớm ngay khi có khung
+            # để giảm hơn một nửa MTTR camera mà vẫn cho tối đa 2 s nếu USB khởi tạo chậm.
+            t_bd = time.monotonic()
+            han = t_bd + max(doi_giay, 2.0)
+            while time.monotonic() < han:
+                da_du_min = (time.monotonic() - t_bd) >= doi_giay
+                if self.co_khung and da_du_min:
+                    break
+                time.sleep(0.05)
         if not self.co_khung:
             self.dong()                     # dừng luồng grab + nhả thiết bị: lần tự mở lại sau không bị EBUSY
             raise SystemExit("Không đọc được khung hình từ camera")
@@ -181,25 +192,58 @@ def sim_bs(a, b):
     return 1 - levenshtein(a, b) / max(len(a), len(b))
 
 
+def _doc_imgsz_metadata(duong_mo_hinh, mac_dinh=IMGSZ):
+    """Đọc kích thước imgsz đã xuất trong metadata.yaml của gói NCNN (ví dụ 320 hoặc 416 cho m_ky_tu)."""
+    meta = os.path.join(duong_mo_hinh, "metadata.yaml")
+    if not os.path.isfile(meta):
+        return mac_dinh
+    try:
+        with open(meta, encoding="utf-8") as fp:
+            noi_dung = fp.read()
+        m = re.search(r"imgsz\s*:\s*\[?\s*(\d{2,4})", noi_dung)
+        if m:
+            val = int(m.group(1))
+            if 128 <= val <= 1280:
+                return val
+    except OSError:
+        pass
+    return mac_dinh
+
+
 # ------------------------------------------------------------- pipeline
 class NhanDienBienSo:
-    def __init__(self):
+    def __init__(self, imgsz_ky_tu=None):
+        from ultralytics import YOLO
+        if imgsz_ky_tu is None:
+            try:
+                import config as _cf
+                imgsz_ky_tu = getattr(_cf, "IMGSZ_KY_TU", None)
+            except Exception:
+                imgsz_ky_tu = None
+        self.imgsz_bien = IMGSZ
+        self.imgsz_ky_tu = int(imgsz_ky_tu) if imgsz_ky_tu else _doc_imgsz_metadata(MO_HINH_KY_TU, IMGSZ)
+        self._khoa_chay = threading.Lock()
         self.m_bien = YOLO(MO_HINH_BIEN, task="detect")
         self.m_ky_tu = YOLO(MO_HINH_KY_TU, task="detect")
         ten = {v: k for k, v in self.m_bien.names.items()}
         if "plate" not in ten:
             raise SystemExit(f"Không thấy lớp 'plate' trong {self.m_bien.names}")
         self.lop_bien = ten["plate"]
-        print("Lớp ký tự:", list(self.m_ky_tu.names.values()))
+        print(f"Lớp ký tự ({len(self.m_ky_tu.names)} lớp, imgsz_ky_tu={self.imgsz_ky_tu}):",
+              list(self.m_ky_tu.names.values()))
         # khởi động (lần chạy đầu luôn chậm)
         gia = np.zeros((480, 640, 3), np.uint8)
-        self.m_bien(gia, imgsz=IMGSZ, verbose=False)
-        self.m_ky_tu(gia, imgsz=IMGSZ, verbose=False)
+        self.m_bien(gia, imgsz=self.imgsz_bien, verbose=False)
+        self.m_ky_tu(gia, imgsz=self.imgsz_ky_tu, verbose=False)
 
     def chay(self, anh):
+        with self._khoa_chay:
+            return self._chay_noi_bo(anh)
+
+    def _chay_noi_bo(self, anh):
         t = {}
         s = time.perf_counter()
-        r = self.m_bien(anh, imgsz=IMGSZ, conf=CONF_BIEN, classes=[self.lop_bien], verbose=False)[0]
+        r = self.m_bien(anh, imgsz=self.imgsz_bien, conf=CONF_BIEN, classes=[self.lop_bien], verbose=False)[0]
         t["phat_hien_bien_ms"] = (time.perf_counter() - s) * 1000
         if len(r.boxes) == 0:
             return {"thay_bien": False, **t}
@@ -216,7 +260,7 @@ class NhanDienBienSo:
             return {"thay_bien": False, **t}
 
         s = time.perf_counter()
-        rk = self.m_ky_tu(vung, imgsz=IMGSZ, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]
+        rk = self.m_ky_tu(vung, imgsz=self.imgsz_ky_tu, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]
         t["nhan_dang_ky_tu_ms"] = (time.perf_counter() - s) * 1000
 
         s = time.perf_counter()

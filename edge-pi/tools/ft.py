@@ -49,13 +49,22 @@ elif a.lenh == "mo-phien":
 elif a.lenh == "dong-phien":
     print("đã đóng phiên", nk.dong_phien(a.thanh_phan or "đóng tay"))
 elif a.lenh == "luot-hong":
-    cot = ["thoi_gian", "chieu", "uid", "the", "ket_qua", "ly_do", "ms_quet_den_barrier", "auth_method"]
+    from tram import Tram
+    cot = Tram.COT_DO_TRE
     moi = not os.path.exists(cf.FILE_DO_TRE)
+    if not moi:
+        with open(cf.FILE_DO_TRE, encoding="utf-8") as f_kt:
+            dong_dau = f_kt.readline().strip().split(",")
+        if dong_dau != cot:
+            import time as _t
+            os.replace(cf.FILE_DO_TRE, cf.FILE_DO_TRE.replace(".csv", f"_cu_{int(_t.time())}.csv"))
+            moi = True
     with open(cf.FILE_DO_TRE, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if moi:
             w.writerow(cot)
         w.writerow([datetime.now().isoformat(timespec="seconds"), "?", "", "", "LOI",
-                    " ".join(x for x in (a.thanh_phan, a.mo_ta) if x) or "trạm không phản hồi (ghi tay)", 0, "KHONG"])
+                    " ".join(x for x in (a.thanh_phan, a.mo_ta) if x) or "trạm không phản hồi (ghi tay)",
+                    0, "KHONG", "", "", "", "", "", ""])
     nk.ghi("he_thong", "INFO", "Ghi tay 1 lượt không phục vụ được: " + (a.thanh_phan or ""))
     print("Đã ghi 1 lượt KHÔNG phục vụ được vào", cf.FILE_DO_TRE)

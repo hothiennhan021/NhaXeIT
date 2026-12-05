@@ -1,15 +1,16 @@
 import os
 import hmac
+import json
 import time
 import math
-import difflib
+import hashlib
 import threading
 from contextlib import contextmanager
 from psycopg2 import pool as pg_pool, OperationalError, InterfaceError
 from psycopg2.errors import UniqueViolation
 from psycopg2.extensions import connection as PgConnection
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, HTTPException, Header, Depends, Request
+from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -47,6 +48,71 @@ FACE_DIM = 512
 MAX_FACES = 5
 _FLOAT32_MAX = 3.4028234e38
 VEHICLE_TYPES = ("xe máy", "ô tô", "xe đạp điện")
+CARD_STATUSES = ("active", "locked", "lost")
+ONLINE_MODES = ("ONLINE", "DEGRADED", "OFFLINE")
+
+
+def _normalize_plate(p: Optional[str]) -> str:
+    return (p or "").replace(".", "").replace("-", "").replace(" ", "").upper()
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = curr
+    return prev[-1]
+
+
+def _plate_similarity_pct(a: Optional[str], b: Optional[str]) -> float:
+    """Độ tương đồng biển số theo khoảng cách chỉnh sửa Levenshtein (thang 0–100%),
+    đồng nhất với công thức 4.1 trong báo cáo và module edge-pi/nhan_dien_bien_so.py."""
+    na, nb = _normalize_plate(a), _normalize_plate(b)
+    if not na or not nb:
+        return 0.0
+    return round((1.0 - _levenshtein(na, nb) / max(len(na), len(nb))) * 100.0, 2)
+
+
+def _parse_pgvector_text(raw: Optional[str]) -> Optional[List[float]]:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    if not s:
+        return None
+    try:
+        vec = [round(float(x), 5) for x in s.split(",")]
+    except ValueError:
+        return None
+    return vec if len(vec) == FACE_DIM else None
+
+
+_TELEMETRY_DDL = """
+CREATE TABLE IF NOT EXISTS edge_telemetry (
+    gate_id INT PRIMARY KEY,
+    updated_at DOUBLE PRECISION NOT NULL,
+    online_mode VARCHAR(20) NOT NULL DEFAULT 'ONLINE',
+    queue_depth INT NOT NULL DEFAULT 0,
+    masked_faults INT NOT NULL DEFAULT 0,
+    failures INT NOT NULL DEFAULT 0,
+    mttf_s DOUBLE PRECISION,
+    mttr_s DOUBLE PRECISION,
+    availability_pct DOUBLE PRECISION,
+    service_availability_pct DOUBLE PRECISION,
+    detail_json TEXT
+);
+"""
+_TELEMETRY_READY = False
+_TELEMETRY_LOCK = threading.Lock()
 DB_POOL_MAX = _parse_int_env("DB_POOL_MAX", 5, min_val=1)
 DB_POOL_MIN = min(DB_POOL_MAX, _parse_int_env("DB_POOL_MIN", 1, min_val=1))
 DB_POOL_WAIT_S = _parse_int_env("DB_POOL_WAIT_S", 5, min_val=1)
@@ -59,7 +125,7 @@ _POOL_LOCK = threading.Lock()
 _POOL_SEM = threading.BoundedSemaphore(DB_POOL_MAX)
 _CONN_LAST_USED: dict[int, float] = {}
 
-app = FastAPI(title="Smart Parking Management System", version="1.0.0")
+app = FastAPI(title="Smart Parking Management System", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -285,6 +351,75 @@ class FaceUpdateRequest(BaseModel):
     replace: bool = True                 # True: xóa vector cũ rồi lưu mới; False: thêm vào (tổng <= 5)
 
 
+class CardStatusUpdateRequest(BaseModel):
+    status: str                          # 'active' | 'locked' | 'lost'
+
+
+class VehicleInsideUpdateRequest(BaseModel):
+    is_inside: bool
+
+
+class EdgeHeartbeatRequest(BaseModel):
+    gate_id: int = 1
+    online_mode: str = "ONLINE"          # 'ONLINE' | 'DEGRADED' | 'OFFLINE'
+    camera_bien_ok: Optional[bool] = True
+    camera_mat_ok: Optional[bool] = None
+    rfid_ok: Optional[bool] = True
+    queue_depth: int = 0
+    masked_faults: int = 0
+    failures: int = 0
+    mttf_s: Optional[float] = None
+    mttr_s: Optional[float] = None
+    availability_pct: Optional[float] = None
+    service_availability_pct: Optional[float] = None
+    stage_ms: Optional[dict] = None
+    audit_alerts: Optional[List[dict]] = None
+
+
+def _read_edge_telemetry_rows(cur) -> list:
+    cur.execute("SELECT to_regclass('public.edge_telemetry') IS NOT NULL AS has_tel;")
+    chk = cur.fetchone()
+    if not chk or not chk["has_tel"]:
+        return []
+    cur.execute("""
+        SELECT gate_id, updated_at, online_mode, queue_depth, masked_faults, failures,
+               mttf_s, mttr_s, availability_pct, service_availability_pct, detail_json
+        FROM edge_telemetry
+        ORDER BY gate_id ASC;
+    """)
+    now_ts = time.time()
+    out = []
+    for r in cur.fetchall():
+        detail = {}
+        if r.get("detail_json"):
+            try:
+                detail = json.loads(r["detail_json"])
+            except Exception:
+                detail = {}
+        age_s = max(0.0, now_ts - float(r["updated_at"] or 0.0))
+        effective_mode = "STALE" if age_s > 120.0 else r["online_mode"]
+        out.append({
+            "gate_id": r["gate_id"],
+            "updated_at": r["updated_at"],
+            "age_s": round(age_s, 1),
+            "online_mode": r["online_mode"],
+            "effective_mode": effective_mode,
+            "queue_depth": r["queue_depth"],
+            "masked_faults": r["masked_faults"],
+            "failures": r["failures"],
+            "mttf_s": r["mttf_s"],
+            "mttr_s": r["mttr_s"],
+            "availability_pct": r["availability_pct"],
+            "service_availability_pct": r["service_availability_pct"],
+            "camera_bien_ok": detail.get("camera_bien_ok"),
+            "camera_mat_ok": detail.get("camera_mat_ok"),
+            "rfid_ok": detail.get("rfid_ok"),
+            "stage_ms": detail.get("stage_ms") or {},
+            "audit_alerts": detail.get("audit_alerts") or [],
+        })
+    return out
+
+
 @app.get("/api/dashboard/stats", dependencies=[Depends(require_admin)])
 def get_dashboard_stats():
     def _run(conn):
@@ -293,18 +428,22 @@ def get_dashboard_stats():
                 SELECT
                     (SELECT COUNT(*) FROM users WHERE role = 'resident') AS total_residents,
                     (SELECT COUNT(*) FROM cards WHERE status = 'active') AS active_cards,
+                    (SELECT COUNT(*) FROM cards WHERE status <> 'active') AS locked_cards,
                     (SELECT COUNT(*) FROM vehicles WHERE is_inside = TRUE) AS vehicles_inside,
                     (SELECT COUNT(*) FROM parking_logs WHERE DATE(event_time) = CURRENT_DATE) AS today_events;
             """)
             counts = cur.fetchone()
             cur.execute("SELECT * FROM parking_logs ORDER BY event_time DESC LIMIT 10;")
             recent_logs = cur.fetchall()
+            edge_gates = _read_edge_telemetry_rows(cur)
             return {
                 "total_residents": counts["total_residents"],
                 "active_cards": counts["active_cards"],
+                "locked_cards": counts["locked_cards"],
                 "vehicles_inside": counts["vehicles_inside"],
                 "today_events": counts["today_events"],
                 "recent_logs": recent_logs,
+                "edge_gates": edge_gates,
             }
 
     return _call_read(_run)
@@ -622,6 +761,267 @@ def delete_resident_face(user_id: int):
             raise HTTPException(status_code=500, detail=str(e))
 
 
+# KHÓA / MỞ KHÓA THẺ RFID (không cần xóa cư dân, bảo toàn toàn bộ lịch sử ra vào)
+@app.patch("/api/cards/{card_id}/status", dependencies=[Depends(require_admin)])
+def update_card_status(card_id: int, data: CardStatusUpdateRequest):
+    new_status = (data.status or "").strip().lower()
+    if new_status not in CARD_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Trạng thái thẻ không hợp lệ (chấp nhận: {', '.join(CARD_STATUSES)})!")
+    for attempt in range(2):
+        wrote = False
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    wrote = True
+                    cur.execute(
+                        _TZ_SQL + " UPDATE cards SET status = %s WHERE card_id = %s RETURNING card_id, uid_rfid, status;",
+                        (new_status, card_id),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise HTTPException(status_code=404, detail="Không tìm thấy thẻ RFID!")
+                    conn.commit()
+                    return {
+                        "status": "success",
+                        "card_id": row["card_id"],
+                        "uid_rfid": row["uid_rfid"],
+                        "card_status": row["status"],
+                        "message": "Đã mở khóa thẻ!" if new_status == "active" else "Đã khóa thẻ RFID!",
+                    }
+        except (OperationalError, InterfaceError) as e:
+            if not wrote and attempt == 0:
+                continue
+            raise HTTPException(status_code=500, detail=str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+
+# CẬP NHẬT TRẠNG THÁI XE ĐANG TRONG BÃI / BÊN NGOÀI (gỡ lỗi kẹt trạng thái anti-passback)
+@app.patch("/api/vehicles/{vehicle_id}/inside-state", dependencies=[Depends(require_admin)])
+def update_vehicle_inside_state(vehicle_id: int, data: VehicleInsideUpdateRequest):
+    for attempt in range(2):
+        wrote = False
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    wrote = True
+                    cur.execute(
+                        _TZ_SQL + " UPDATE vehicles SET is_inside = %s WHERE vehicle_id = %s RETURNING vehicle_id, plate_number, is_inside;",
+                        (bool(data.is_inside), vehicle_id),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise HTTPException(status_code=404, detail="Không tìm thấy phương tiện!")
+                    conn.commit()
+                    return {
+                        "status": "success",
+                        "vehicle_id": row["vehicle_id"],
+                        "plate_number": row["plate_number"],
+                        "is_inside": row["is_inside"],
+                        "message": "Đã chuyển trạng thái xe sang: " + ("Đang trong bãi" if row["is_inside"] else "Bên ngoài"),
+                    }
+        except (OperationalError, InterfaceError) as e:
+            if not wrote and attempt == 0:
+                continue
+            raise HTTPException(status_code=500, detail=str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+
+# ĐỒNG BỘ BỘ NHỚ ĐỆM TRẠM BIÊN (Edge Cache Sync với ETag + delta inside_uids)
+@app.get("/api/edge/cache-sync", dependencies=[Depends(require_device)])
+def sync_edge_cache(
+    response: Response,
+    if_none_match: Optional[str] = Header(default=None),
+    known_profile_hash: Optional[str] = None,
+):
+    def _run(conn):
+        with conn.cursor() as cur:
+            cur.execute(_TZ_SQL + """
+                SELECT c.card_id,
+                       UPPER(TRIM(c.uid_rfid)) AS uid_rfid,
+                       c.status,
+                       u.user_id,
+                       u.full_name,
+                       u.apartment,
+                       v.vehicle_id,
+                       v.plate_number,
+                       COALESCE(v.is_inside, FALSE) AS is_inside,
+                       COALESCE((
+                           SELECT array_agg(f.embedding::text ORDER BY f.face_id ASC)
+                           FROM face_embeddings f
+                           WHERE f.user_id = u.user_id
+                       ), ARRAY[]::text[]) AS embeddings_raw
+                FROM cards c
+                JOIN users u ON c.user_id = u.user_id
+                LEFT JOIN LATERAL (
+                    SELECT vehicle_id, plate_number, is_inside
+                    FROM vehicles v2
+                    WHERE v2.card_id = c.card_id
+                    ORDER BY v2.vehicle_id ASC
+                    LIMIT 1
+                ) v ON TRUE
+                WHERE u.role = 'resident'
+                ORDER BY c.card_id ASC;
+            """)
+            rows = cur.fetchall()
+
+        cards_out = []
+        inside_uids = []
+        profile_hasher = hashlib.sha256()
+        profile_hasher.update(f"ft={FACE_THRESHOLD:.2f}|".encode("utf-8"))
+
+        for r in rows:
+            uid = r["uid_rfid"] or ""
+            if not uid:
+                continue
+            plate_norm = _normalize_plate(r["plate_number"])
+            raw_embs = r["embeddings_raw"] or []
+            profile_hasher.update(
+                f"{uid}|{r['status']}|{r['full_name']}|{r['apartment']}|{plate_norm}|{len(raw_embs)}|".encode("utf-8")
+            )
+            for emb_txt in raw_embs:
+                profile_hasher.update(emb_txt.encode("utf-8"))
+                profile_hasher.update(b"|")
+            if r["is_inside"]:
+                inside_uids.append(uid)
+            cards_out.append((uid, r, plate_norm, raw_embs))
+
+        profile_hash = profile_hasher.hexdigest()[:24]
+        state_hasher = hashlib.sha256(f"{profile_hash}|inside={','.join(inside_uids)}".encode("utf-8"))
+        etag = f'"{state_hasher.hexdigest()[:24]}"'
+
+        inm = (if_none_match or "").strip()
+        if inm and inm == etag:
+            return None, etag
+
+        if known_profile_hash and known_profile_hash.strip() == profile_hash:
+            return {
+                "profiles_modified": False,
+                "profile_hash": profile_hash,
+                "face_threshold": FACE_THRESHOLD,
+                "inside_uids": inside_uids,
+                "cards": None,
+            }, etag
+
+        serialized_cards = {}
+        for uid, r, plate_norm, raw_embs in cards_out:
+            embs = [v for v in (_parse_pgvector_text(t) for t in raw_embs) if v is not None]
+            serialized_cards[uid] = {
+                "card_id": r["card_id"],
+                "status": r["status"],
+                "full_name": r["full_name"],
+                "apartment": r["apartment"],
+                "plate_number": plate_norm,
+                "embeddings": embs,
+            }
+
+        return {
+            "profiles_modified": True,
+            "profile_hash": profile_hash,
+            "face_threshold": FACE_THRESHOLD,
+            "inside_uids": inside_uids,
+            "cards": serialized_cards,
+        }, etag
+
+    payload, etag = _call_read(_run)
+    if payload is None:
+        return Response(status_code=304, headers={"ETag": etag})
+    response.headers["ETag"] = etag
+    return payload
+
+
+# TELEMETRY CHỊU LỖI & HẬU KIỂM TỪ TRẠM BIÊN (Lecture 4 Bước 6–7: Observe & Feedback)
+@app.post("/api/edge/heartbeat", dependencies=[Depends(require_device)])
+def receive_edge_heartbeat(hb: EdgeHeartbeatRequest):
+    global _TELEMETRY_READY
+    gate_id = max(1, min(99, int(hb.gate_id)))
+    mode = (hb.online_mode or "ONLINE").strip().upper()
+    if mode not in ONLINE_MODES:
+        mode = "ONLINE"
+
+    def _safe_float(x: Optional[float], lo: float = 0.0, hi: float = 1e9) -> Optional[float]:
+        if x is None:
+            return None
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        return round(max(lo, min(hi, v)), 4) if math.isfinite(v) else None
+
+    detail = {
+        "camera_bien_ok": hb.camera_bien_ok,
+        "camera_mat_ok": hb.camera_mat_ok,
+        "rfid_ok": hb.rfid_ok,
+        "stage_ms": (hb.stage_ms or {}) if isinstance(hb.stage_ms, dict) else {},
+        "audit_alerts": (hb.audit_alerts or [])[:20] if isinstance(hb.audit_alerts, list) else [],
+    }
+    detail_str = json.dumps(detail, ensure_ascii=False)[:8192]
+    ts = time.time()
+
+    for attempt in range(2):
+        wrote = False
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    if not _TELEMETRY_READY:
+                        with _TELEMETRY_LOCK:
+                            if not _TELEMETRY_READY:
+                                cur.execute(_TELEMETRY_DDL)
+                                _TELEMETRY_READY = True
+                    wrote = True
+                    cur.execute(_TZ_SQL + """
+                        INSERT INTO edge_telemetry (
+                            gate_id, updated_at, online_mode, queue_depth, masked_faults, failures,
+                            mttf_s, mttr_s, availability_pct, service_availability_pct, detail_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (gate_id) DO UPDATE SET
+                            updated_at = EXCLUDED.updated_at,
+                            online_mode = EXCLUDED.online_mode,
+                            queue_depth = EXCLUDED.queue_depth,
+                            masked_faults = EXCLUDED.masked_faults,
+                            failures = EXCLUDED.failures,
+                            mttf_s = EXCLUDED.mttf_s,
+                            mttr_s = EXCLUDED.mttr_s,
+                            availability_pct = EXCLUDED.availability_pct,
+                            service_availability_pct = EXCLUDED.service_availability_pct,
+                            detail_json = EXCLUDED.detail_json;
+                    """, (
+                        gate_id,
+                        ts,
+                        mode,
+                        max(0, int(hb.queue_depth)),
+                        max(0, int(hb.masked_faults)),
+                        max(0, int(hb.failures)),
+                        _safe_float(hb.mttf_s),
+                        _safe_float(hb.mttr_s),
+                        _safe_float(hb.availability_pct, 0.0, 100.0),
+                        _safe_float(hb.service_availability_pct, 0.0, 100.0),
+                        detail_str,
+                    ))
+                    conn.commit()
+                    return {"ok": True, "gate_id": gate_id, "ts": ts}
+        except (OperationalError, InterfaceError) as e:
+            if not wrote and attempt == 0:
+                continue
+            raise HTTPException(status_code=500, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/edge/telemetry", dependencies=[Depends(require_admin)])
+def get_edge_telemetry():
+    def _run(conn):
+        with conn.cursor() as cur:
+            return _read_edge_telemetry_rows(cur)
+
+    return _call_read(_run)
+
+
 # Gate Events (Core Logic cho Edge Controller / Barrier)
 # RT1: gộp SET LOCAL + kiểm tra trùng event_id + tra thẻ/xe + tính MAX(cosine) khuôn mặt
 _GATE_READ_SQL = _TZ_SQL + """
@@ -759,16 +1159,12 @@ def process_gate_event(event: GateEventRequest):
                         conn.commit()
                         return {"result": "DENIED", "open_barrier": False, "reason": "Thẻ đang bị khóa"}
 
-                    # 3. So khớp biển số xe (Decision Engine theo sơ đồ)
-                    reg_plate = (row["plate_number"] or "").replace(".", "").replace("-", "").replace(" ", "").upper()
-                    read_plate = (event.plate_read or "").replace(".", "").replace("-", "").replace(" ", "").upper()
+                    # 3. So khớp biển số xe (Decision Engine đồng nhất khoảng cách chỉnh sửa Levenshtein)
+                    reg_plate = _normalize_plate(row["plate_number"])
+                    read_plate = _normalize_plate(event.plate_read)
 
-                    sim_bs = 0.0
-                    plate_match = False
-                    if reg_plate and read_plate:
-                        sim_bs = round(difflib.SequenceMatcher(None, reg_plate, read_plate).ratio() * 100, 2)
-                        if sim_bs >= 85.0:
-                            plate_match = True
+                    sim_bs = _plate_similarity_pct(reg_plate, read_plate)
+                    plate_match = sim_bs >= 85.0 if (reg_plate and read_plate) else False
 
                     result = "DENIED"
                     reason = ""

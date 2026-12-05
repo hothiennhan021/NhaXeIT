@@ -40,6 +40,37 @@ if mo:
     vuot = [x for x in mo if x > a.nguong]
     print(f"   S-11 (≤ {a.nguong:.0f} ms): {'ĐẠT' if not vuot else f'KHÔNG ĐẠT – {len(vuot)} lượt vượt'}")
 
+# Bảng phân rã % exe time từng khâu xử lý video/mạng (Lecture 5 – Embedded SW Profiling, slide 65)
+CAC_KHAU = [
+    ("chup_ms", "Giải mã khung V4L2 MJPEG"),
+    ("bien_ms", "Phát hiện vùng biển (YOLO26n NCNN)"),
+    ("ky_tu_ms", "Nhận dạng ký tự OCR (YOLOv10n NCNN)"),
+    ("mat_ms", "Trích xuất mặt 512-D (InsightFace)"),
+    ("mang_ms", "Giao tiếp HTTPS & CSDL Server"),
+]
+trung_binh_khau = {}
+for cot, _ in CAC_KHAU:
+    ds_v = []
+    for d in dt:
+        try:
+            if d.get(cot) not in (None, ""):
+                ds_v.append(float(d[cot]))
+        except (TypeError, ValueError):
+            pass
+    if ds_v:
+        trung_binh_khau[cot] = sum(ds_v) / len(ds_v)
+tong_khau = sum(trung_binh_khau.values())
+if tong_khau > 0:
+    print("\n== Phân rã thời gian thực thi trung bình (% exe time – Lecture 5):")
+    for cot, mo_ta in CAC_KHAU:
+        if cot in trung_binh_khau:
+            v = trung_binh_khau[cot]
+            print(f"   - {mo_ta:<38}: {v:6.1f} ms  ({v / tong_khau * 100:5.1f} %)")
+    ds_spec = [int(d["spec_hit"]) for d in dt if str(d.get("spec_hit", "")).isdigit()]
+    if ds_spec:
+        print(f"   - Tỷ lệ trúng Đọc trước suy đoán (Speculation): {sum(ds_spec)}/{len(ds_spec)} "
+              f"({sum(ds_spec) / len(ds_spec) * 100:.1f} %)")
+
 nk = doc("nhat_ky.csv")
 print(f"\n== nhat_ky.csv: {len(nk)} lượt")
 for chieu in ("VAO", "RA"):

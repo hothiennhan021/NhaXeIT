@@ -57,3 +57,46 @@ def ghi_json(f, d):
     finally:
         if os.path.exists(tam):
             os.remove(tam)
+
+
+def thu_muc_ramdisk(ten_con="anh_tam", bat=True):
+    """Trên Linux (Raspberry Pi OS), trả về đường dẫn trên /dev/shm (tmpfs nằm trong LPDDR4 RAM)
+    để ghi ảnh bằng chứng thường nhật và tệp tạm ở tốc độ bộ nhớ (~100 ns), tránh làm mòn chu kỳ
+    xóa/ghi (ERASE/Program) của thẻ nhớ microSD NAND Flash (Lecture 5).
+    Trên Windows hoặc khi tắt cờ bat, trả về None để dùng thư mục mặc định trên đĩa."""
+    if not bat or os.name != "posix":
+        return None
+    goc_shm = "/dev/shm"
+    if not (os.path.isdir(goc_shm) and os.access(goc_shm, os.W_OK)):
+        return None
+    dich = os.path.join(goc_shm, "nhaxe_it", ten_con)
+    try:
+        os.makedirs(dich, exist_ok=True)
+        return dich
+    except OSError:
+        return None
+
+
+def don_vong_dem_tep(thu_muc, toi_da=120):
+    """Giữ tối đa `toi_da` tệp mới nhất trong thư mục RAMDISK (ring buffer), tự xóa tệp cũ nhất."""
+    if not thu_muc or toi_da <= 0 or not os.path.isdir(thu_muc):
+        return
+    try:
+        tep = []
+        with os.scandir(thu_muc) as it:
+            for e in it:
+                if e.is_file():
+                    try:
+                        tep.append((e.stat().st_mtime, e.path))
+                    except OSError:
+                        pass
+        if len(tep) <= toi_da:
+            return
+        tep.sort(key=lambda x: x[0])
+        for _, duong in tep[: len(tep) - toi_da]:
+            try:
+                os.remove(duong)
+            except OSError:
+                pass
+    except OSError:
+        pass

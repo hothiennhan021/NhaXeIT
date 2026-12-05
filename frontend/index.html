@@ -173,7 +173,8 @@
                         <div class="d-flex justify-content-between align-items-center">
                             <div>
                                 <small class="text-muted">Thẻ RFID Hoạt Động</small>
-                                <h3 class="fw-bold mt-1 text-success" id="stat-cards">0</h3>
+                                <h3 class="fw-bold mt-1 text-success mb-0" id="stat-cards">0</h3>
+                                <small class="text-danger fw-medium" id="stat-locked-note" style="display:none;font-size:0.75rem;"></small>
                             </div>
                             <span style="font-size:2rem;opacity:0.4">💳</span>
                         </div>
@@ -200,6 +201,19 @@
                             <span style="font-size:2rem;opacity:0.4">🔁</span>
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <div class="card card-custom p-4 bg-white mb-4">
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                    <div>
+                        <h5 class="fw-bold mb-0">Giám Sát Trạm Biên &amp; Độ Tin Cậy Hệ Thống (V2)</h5>
+                        <small class="text-muted">Theo dõi trực tiếp trạng thái phần cứng, hàng đợi Offline, MTTF/MTTR/Availability và cảnh báo hậu kiểm</small>
+                    </div>
+                    <button class="btn btn-outline-secondary btn-sm" onclick="loadDashboard()">↻ Làm mới</button>
+                </div>
+                <div id="edge-telemetry-container">
+                    <div class="text-muted small">Đang tải trạng thái trạm biên...</div>
                 </div>
             </div>
 
@@ -401,14 +415,118 @@
             if (tab === 'logs') loadLogs();
         }
 
+        function fmtDuration(sec) {
+            if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '—';
+            const s = Number(sec);
+            if (s < 60) return s.toFixed(1) + ' s';
+            if (s < 3600) return Math.floor(s / 60) + 'p ' + Math.round(s % 60) + 's';
+            return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'p';
+        }
+
+        function renderEdgeTelemetry(gates) {
+            const box = document.getElementById("edge-telemetry-container");
+            if (!box) return;
+            if (!gates || gates.length === 0) {
+                box.innerHTML = `<div class="alert alert-light border mb-0 small text-secondary">
+                    Chưa nhận nhịp tim từ trạm biên Raspberry Pi. Khi chạy <code>tram_gui.py --server</code>, chỉ số <strong>Availability, MTTF, MTTR, % exe time</strong> và cảnh báo hậu kiểm sẽ hiển thị tại đây.
+                </div>`;
+                return;
+            }
+            box.innerHTML = gates.map(g => {
+                const mode = g.effective_mode || g.online_mode;
+                const modeBadge = mode === 'ONLINE'
+                    ? '<span class="badge badge-allowed">● ONLINE</span>'
+                    : mode === 'DEGRADED'
+                    ? '<span class="badge bg-warning text-dark">● CHẠY SUY GIẢM (CHE GIẤU LỖI)</span>'
+                    : mode === 'STALE'
+                    ? '<span class="badge bg-secondary">● MẤT TÍN HIỆU (&gt; 2 phút)</span>'
+                    : '<span class="badge badge-denied">● OFFLINE CỤC BỘ</span>';
+
+                const hwPill = (label, ok) => ok === null || ok === undefined
+                    ? `<span class="badge bg-light text-secondary border">${label}: Dùng chung</span>`
+                    : ok
+                    ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${label}: Tốt</span>`
+                    : `<span class="badge bg-danger">${label}: Lỗi</span>`;
+
+                const av = g.availability_pct !== null && g.availability_pct !== undefined
+                    ? Number(g.availability_pct).toFixed(4) + '%' : '—';
+                const sav = g.service_availability_pct !== null && g.service_availability_pct !== undefined
+                    ? Number(g.service_availability_pct).toFixed(2) + '%' : '—';
+
+                const st = g.stage_ms || {};
+                const stageKeys = [
+                    ['chup_ms', 'Chụp V4L2', '#64748b'],
+                    ['bien_ms', 'Phát hiện biển', '#3b82f6'],
+                    ['ky_tu_ms', 'OCR ký tự', '#0ea5e9'],
+                    ['mat_ms', 'Khuôn mặt', '#8b5cf6'],
+                    ['mang_ms', 'Mạng/Server', '#10b981']
+                ];
+                const totalStage = stageKeys.reduce((acc, [k]) => acc + (Number(st[k]) || 0), 0);
+                const stageHtml = totalStage > 0 ? `
+                    <div class="mt-2 pt-2 border-top small">
+                        <div class="text-muted mb-1">Phân rã thời gian xử lý trung bình (<code>% exe time</code> — tổng ${Math.round(totalStage)} ms${st.spec_hit_rate !== undefined ? `, đọc trước trúng ${st.spec_hit_rate}%` : ''}):</div>
+                        <div class="d-flex flex-wrap gap-2">
+                            ${stageKeys.filter(([k]) => Number(st[k]) > 0).map(([k, lbl, color]) => {
+                                const v = Number(st[k]);
+                                const pct = ((v / totalStage) * 100).toFixed(1);
+                                return `<span class="badge border text-dark bg-light"><span style="color:${color}">■</span> ${lbl}: ${Math.round(v)} ms (${pct}%)</span>`;
+                            }).join('')}
+                        </div>
+                    </div>` : '';
+
+                const alerts = Array.isArray(g.audit_alerts) ? g.audit_alerts : [];
+                const alertHtml = alerts.length > 0 ? `
+                    <div class="alert alert-warning py-2 px-3 mt-2 mb-0 small">
+                        <strong>⚠ Cần hậu kiểm sau đồng bộ Offline (${alerts.length}):</strong>
+                        <ul class="mb-0 ps-3 mt-1">
+                            ${alerts.map(a => `<li><code>${escapeHtml(a.event_id || '')}</code> — ${escapeHtml(a.note || '')}</li>`).join('')}
+                        </ul>
+                    </div>` : '';
+
+                return `
+                    <div class="border rounded-3 p-3 mb-2 bg-light bg-opacity-50">
+                        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                            <div class="d-flex align-items-center gap-2 flex-wrap">
+                                <strong>Cổng #${escapeHtml(g.gate_id)}</strong>
+                                ${modeBadge}
+                                ${hwPill('Cam Biển', g.camera_bien_ok)}
+                                ${hwPill('Cam Mặt', g.camera_mat_ok)}
+                                ${hwPill('RFID RC522', g.rfid_ok)}
+                            </div>
+                            <small class="text-muted">Cập nhật ${fmtDuration(g.age_s)} trước</small>
+                        </div>
+                        <div class="row g-2 small">
+                            <div class="col-6 col-md-2"><strong>Availability:</strong> <span class="text-success fw-bold">${av}</span></div>
+                            <div class="col-6 col-md-2"><strong>Theo lượt:</strong> <span>${sav}</span></div>
+                            <div class="col-6 col-md-2"><strong>MTTF:</strong> <span>${fmtDuration(g.mttf_s)}</span></div>
+                            <div class="col-6 col-md-2"><strong>MTTR:</strong> <span>${fmtDuration(g.mttr_s)}</span></div>
+                            <div class="col-6 col-md-2"><strong>Lỗi đã che giấu:</strong> <span>${Number(g.masked_faults || 0)}</span></div>
+                            <div class="col-6 col-md-2"><strong>Hàng đợi Offline:</strong> <span class="${g.queue_depth > 0 ? 'text-danger fw-bold' : ''}">${Number(g.queue_depth || 0)} lượt</span></div>
+                        </div>
+                        ${stageHtml}
+                        ${alertHtml}
+                    </div>`;
+            }).join('');
+        }
+
         async function loadDashboard() {
             try {
                 const res  = await apiFetch(`${API_BASE}/dashboard/stats`);
                 const data = await res.json();
                 document.getElementById("stat-residents").innerText = data.total_residents;
                 document.getElementById("stat-cards").innerText     = data.active_cards;
+                const lockedNote = document.getElementById("stat-locked-note");
+                if (lockedNote) {
+                    if (data.locked_cards > 0) {
+                        lockedNote.style.display = 'block';
+                        lockedNote.innerText = `Đang khóa: ${data.locked_cards} thẻ`;
+                    } else {
+                        lockedNote.style.display = 'none';
+                    }
+                }
                 document.getElementById("stat-inside").innerText    = data.vehicles_inside;
                 document.getElementById("stat-events").innerText    = data.today_events;
+                renderEdgeTelemetry(data.edge_gates || []);
 
                 const tbody = document.getElementById("dashboard-recent-logs");
                 if (!data.recent_logs || data.recent_logs.length === 0) {
@@ -418,12 +536,12 @@
                 tbody.innerHTML = data.recent_logs.map(log => `
                     <tr>
                         <td>${new Date(log.event_time).toLocaleString('vi-VN')}</td>
-                        <td><span class="badge ${log.direction === 'IN' ? 'bg-primary' : 'bg-secondary'}">${log.direction}</span></td>
+                        <td><span class="badge ${log.direction === 'IN' ? 'bg-primary' : 'bg-secondary'}">${escapeHtml(log.direction)}</span></td>
                         <td><strong>${fmtPlate(log.plate_read) || 'N/A'}</strong></td>
                         <td>${log.sim_bs ? log.sim_bs + '%' : '-'}</td>
                         <td>${log.sim_km ? log.sim_km + '%' : '-'}</td>
-                        <td><span class="badge ${log.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${log.result}</span></td>
-                        <td><small>${log.reason || ''}</small></td>
+                        <td><span class="badge ${log.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${escapeHtml(log.result)}</span></td>
+                        <td><small>${escapeHtml(log.reason || '')}</small></td>
                     </tr>
                 `).join('');
             } catch (err) {
@@ -441,12 +559,29 @@
                     return;
                 }
                 residentsCache = list;
-                tbody.innerHTML = list.map(r => `
+                tbody.innerHTML = list.map(r => {
+                    const isActive = (r.card_status || 'active') === 'active';
+                    const cardBadge = isActive
+                        ? '<span class="badge bg-success-subtle text-success border border-success-subtle ms-1">Hoạt động</span>'
+                        : `<span class="badge bg-danger ms-1">${r.card_status === 'lost' ? 'Báo mất' : 'Đang khóa'}</span>`;
+                    const lockBtn = r.card_id ? `
+                        <button class="btn ${isActive ? 'btn-outline-warning text-dark' : 'btn-success'} btn-sm me-1"
+                                onclick="toggleCardStatus(${r.user_id})"
+                                title="${isActive ? 'Khóa khẩn cấp thẻ này (bảo toàn lịch sử)' : 'Mở khóa lại thẻ'}">
+                            ${isActive ? '🔒 Khóa' : '🔓 Mở'}
+                        </button>` : '';
+                    const insideBtn = r.vehicle_id ? `
+                        <button class="btn btn-outline-secondary btn-sm me-1"
+                                onclick="toggleInsideState(${r.user_id})"
+                                title="Đảo trạng thái Trong bãi / Bên ngoài khi xe bị kẹt lượt">
+                            ⇄ Vị trí
+                        </button>` : '';
+                    return `
                     <tr>
                         <td class="fw-bold">${escapeHtml(r.full_name)}</td>
                         <td>${escapeHtml(r.apartment)}</td>
                         <td>${escapeHtml(r.phone) || '-'}</td>
-                        <td><code>${escapeHtml(r.uid_rfid) || 'Chưa cấp'}</code></td>
+                        <td><code>${escapeHtml(r.uid_rfid) || 'Chưa cấp'}</code>${r.card_id ? cardBadge : ''}</td>
                         <td><span class="badge bg-dark" style="letter-spacing:.5px">${fmtPlate(r.plate_number) || 'Chưa ĐK'}</span></td>
                         <td>${escapeHtml(r.vehicle_type) || '-'}</td>
                         <td>
@@ -454,7 +589,9 @@
                                 ? '<span class="badge bg-warning text-dark">Đang trong bãi</span>'
                                 : '<span class="badge bg-light text-secondary border">Bên ngoài</span>'}
                         </td>
-                        <td class="text-center">
+                        <td class="text-center text-nowrap">
+                            ${lockBtn}
+                            ${insideBtn}
                             <button class="btn btn-outline-primary btn-sm me-1" onclick="editResident(${r.user_id})">
                                 ✎ Sửa
                             </button>
@@ -462,8 +599,8 @@
                                 🗑 Hủy ĐK
                             </button>
                         </td>
-                    </tr>
-                `).join('');
+                    </tr>`;
+                }).join('');
             } catch (err) {
                 console.error(err);
             }
@@ -481,14 +618,14 @@
                 tbody.innerHTML = logs.map(l => `
                     <tr>
                         <td>${new Date(l.event_time).toLocaleString('vi-VN')}</td>
-                        <td>${l.gate_name || 'Cổng #' + l.gate_id}</td>
-                        <td><strong>${l.full_name || 'Khách/Chưa rõ'}</strong></td>
-                        <td><code>${l.uid_rfid || '-'}</code></td>
+                        <td>${escapeHtml(l.gate_name || 'Cổng #' + l.gate_id)}</td>
+                        <td><strong>${escapeHtml(l.full_name || 'Khách/Chưa rõ')}</strong></td>
+                        <td><code>${escapeHtml(l.uid_rfid || '-')}</code></td>
                         <td>${fmtPlate(l.plate_read) || '-'}</td>
                         <td>${l.sim_bs ? l.sim_bs + '%' : '-'}</td>
                         <td>${l.sim_km ? l.sim_km + '%' : '-'}</td>
-                        <td><span class="badge ${l.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${l.result}</span></td>
-                        <td><small>${l.reason || ''}</small></td>
+                        <td><span class="badge ${l.result === 'ALLOWED' ? 'badge-allowed' : 'badge-denied'}">${escapeHtml(l.result)}</span></td>
+                        <td><small>${escapeHtml(l.reason || '')}</small></td>
                     </tr>
                 `).join('');
             } catch (err) {
@@ -694,6 +831,77 @@
             if (result.isConfirmed && result.value === true) {
                 Swal.fire({ icon: 'success', title: 'Đã cập nhật', showConfirmButton: false, timer: 1200 });
                 loadResidents();
+            }
+        }
+
+        async function toggleCardStatus(userId) {
+            const r = residentsCache.find(x => x.user_id === userId);
+            if (!r || !r.card_id) return;
+            const isActive = (r.card_status || 'active') === 'active';
+            const nextStatus = isActive ? 'locked' : 'active';
+            const confirm = await Swal.fire({
+                icon: isActive ? 'warning' : 'question',
+                title: isActive ? 'Khóa thẻ RFID này?' : 'Mở khóa thẻ RFID?',
+                text: isActive
+                    ? `Thẻ ${r.uid_rfid} của cư dân ${r.full_name} sẽ bị từ chối tại mọi cổng (giữ nguyên lịch sử ra vào).`
+                    : `Cho phép thẻ ${r.uid_rfid} của cư dân ${r.full_name} hoạt động trở lại?`,
+                showCancelButton: true,
+                confirmButtonText: isActive ? 'Khóa thẻ ngay' : 'Mở khóa',
+                cancelButtonText: 'Hủy',
+                confirmButtonColor: isActive ? '#f59e0b' : '#10b981',
+                cancelButtonColor: '#64748b'
+            });
+            if (!confirm.isConfirmed) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/cards/${r.card_id}/status`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ status: nextStatus })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    Swal.fire({ icon: 'error', title: 'Lỗi', text: data.detail || 'Không cập nhật được trạng thái thẻ!' });
+                    return;
+                }
+                Swal.fire({ icon: 'success', title: data.message || 'Đã cập nhật', showConfirmButton: false, timer: 1100 });
+                loadResidents();
+                loadDashboard();
+            } catch (err) {
+                Swal.fire({ icon: 'error', title: 'Lỗi kết nối', text: err.message });
+            }
+        }
+
+        async function toggleInsideState(userId) {
+            const r = residentsCache.find(x => x.user_id === userId);
+            if (!r || !r.vehicle_id) return;
+            const nextInside = !r.is_inside;
+            const confirm = await Swal.fire({
+                icon: 'question',
+                title: 'Điều chỉnh vị trí phương tiện?',
+                text: `Chuyển xe ${r.plate_number} (${r.full_name}) sang trạng thái "${nextInside ? 'Đang trong bãi' : 'Bên ngoài'}"?`,
+                showCancelButton: true,
+                confirmButtonText: 'Xác nhận đổi',
+                cancelButtonText: 'Hủy',
+                confirmButtonColor: '#3b82f6',
+                cancelButtonColor: '#64748b'
+            });
+            if (!confirm.isConfirmed) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/vehicles/${r.vehicle_id}/inside-state`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ is_inside: nextInside })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    Swal.fire({ icon: 'error', title: 'Lỗi', text: data.detail || 'Không đổi được trạng thái xe!' });
+                    return;
+                }
+                Swal.fire({ icon: 'success', title: data.message || 'Đã cập nhật', showConfirmButton: false, timer: 1100 });
+                loadResidents();
+                loadDashboard();
+            } catch (err) {
+                Swal.fire({ icon: 'error', title: 'Lỗi kết nối', text: err.message });
             }
         }
 

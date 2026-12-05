@@ -12,15 +12,18 @@ CƠ CHẾ CHỊU LỖI của trạm (Lecture 4 – bước 2 cô lập, bước 
                     offline_queue.db (FIXED). Lượt server trả lỗi cố định (4xx, hoặc 5xx quá 5 lần) được đưa
                     ra khỏi hàng đợi (da_gui=2) để không chặn các lượt sau.
 """
+import csv
 import json
 import os
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime
 
 import config as cf
 import nhat_ky_loi as nk
+from luu_tru import doc_json, ghi_json
 
 CAMERA_MAT_KHUNG_GIAY = 2.0     # không có khung mới quá thời gian này = camera hỏng
 CAMERA_THU_LAI_GIAY = 2.0
@@ -89,7 +92,7 @@ class CameraTuPhucHoi:
             if self._dung.wait(CAMERA_THU_LAI_GIAY):
                 break
             try:
-                moi = CameraNen(self.chi_so)            # có 3 s chờ camera chỉnh sáng
+                moi = CameraNen(self.chi_so, doi_giay=getattr(cf, "CAMERA_MO_LAI_DOI_GIAY", 0.4))
             except BaseException as e:                  # noqa: BLE001
                 if isinstance(e, KeyboardInterrupt):
                     raise
@@ -207,27 +210,138 @@ def _db_hang_doi():
         c.close()
 
 
+def _tom_tat_tin_cay():
+    """Tổng hợp nhanh MTTF, MTTR, Availability (%) từ phiên hiện tại trong ft_log.db
+    và phân rã thời gian xử lý trung bình (% exe time) từ do_tre.csv để đẩy lên Web Admin."""
+    out = {
+        "masked_faults": 0,
+        "failures": 0,
+        "mttf_s": None,
+        "mttr_s": None,
+        "availability_pct": None,
+        "service_availability_pct": None,
+        "stage_ms": {},
+    }
+    if not os.path.exists(nk.FILE_DB):
+        return out
+    try:
+        with closing(sqlite3.connect(nk.FILE_DB, timeout=2)) as db:
+            r_ph = db.execute("SELECT id, bat_dau, ket_thuc FROM phien ORDER BY id DESC LIMIT 1").fetchone()
+            if not r_ph:
+                return out
+            wb = float(r_ph[1])
+            we = max(wb, float(r_ph[2] or time.time()))
+            T = we - wb
+            su_kien = db.execute(
+                "SELECT ts, thanh_phan, loai FROM su_kien WHERE loai != 'INFO' AND ts <= ? ORDER BY ts, id",
+                (we,),
+            ).fetchall()
+
+        khoang = []
+        dang_mo = {}
+        for ts, tp, loai in su_kien:
+            if tp in dang_mo:
+                t0, l0 = dang_mo.pop(tp)
+                khoang.append((t0, max(t0, ts), tp, l0))
+            if loai in ("FAILURE", "MASKED_FAULT"):
+                dang_mo[tp] = (ts, loai)
+        for tp, (t0, l0) in dang_mo.items():
+            khoang.append((t0, max(t0, we), tp, l0))
+
+        khoang = [(max(b, wb), min(e, we), tp, l) for b, e, tp, l in khoang if e > wb and b < we]
+        that_bai = sorted(k for k in khoang if k[3] == "FAILURE")
+        che_giau = [k for k in khoang if k[3] == "MASKED_FAULT"]
+        out["masked_faults"] = len(che_giau)
+        out["failures"] = len(that_bai)
+
+        hop = []
+        for b, e, *_ in that_bai:
+            if hop and b <= hop[-1][1]:
+                hop[-1][1] = max(hop[-1][1], e)
+            else:
+                hop.append([b, e])
+        n_ngung = len(hop)
+        s_ttr = sum(e - b for b, e in hop)
+        s_ttf = max(0.0, T - s_ttr)
+        if T > 0:
+            out["availability_pct"] = round((s_ttf / T) * 100.0, 4)
+            out["mttf_s"] = round(s_ttf / n_ngung if n_ngung else s_ttf, 2)
+            out["mttr_s"] = round(s_ttr / n_ngung, 2) if n_ngung else 0.0
+
+        if os.path.exists(cf.FILE_DO_TRE):
+            luot = []
+            with open(cf.FILE_DO_TRE, encoding="utf-8") as fp:
+                for d in csv.DictReader(fp):
+                    try:
+                        ts_l = datetime.fromisoformat(d["thoi_gian"]).timestamp()
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if wb - 1 <= ts_l <= we + 1:
+                        luot.append(d)
+            if luot:
+                khong_pv = sum(1 for d in luot if d.get("auth_method") == "KHONG" or d.get("ket_qua") == "LOI")
+                out["service_availability_pct"] = round(((len(luot) - khong_pv) / len(luot)) * 100.0, 2)
+                gan_day = luot[-30:]
+                stage_avg = {}
+                for k in ("chup_ms", "bien_ms", "ky_tu_ms", "mat_ms", "mang_ms"):
+                    vals = []
+                    for d in gan_day:
+                        try:
+                            if d.get(k) not in (None, ""):
+                                vals.append(float(d[k]))
+                        except (TypeError, ValueError):
+                            pass
+                    if vals:
+                        stage_avg[k] = round(sum(vals) / len(vals), 1)
+                spec_vals = [int(d["spec_hit"]) for d in gan_day if str(d.get("spec_hit", "")).isdigit()]
+                if spec_vals:
+                    stage_avg["spec_hit_rate"] = round((sum(spec_vals) / len(spec_vals)) * 100.0, 1)
+                out["stage_ms"] = stage_avg
+    except Exception:                                   # noqa: BLE001
+        pass
+    return out
+
+
 class KetNoiServer:
-    def __init__(self, session, url_su_kien, post_fn):
-        # Session riêng cho luồng nền (ping + gửi bù) vì requests.Session không an toàn khi 2 luồng dùng chung,
-        # NHƯNG dùng chung HTTPAdapter (pool urllib3, an toàn đa luồng) với session chính: socket HTTPS mà ping
-        # vừa dùng (5 s/lần) chính là socket lượt xe kế tiếp lấy ra (pool LIFO) → không phải bắt tay TLS lại,
-        # không dính socket cũ đã bị đóng ngầm (gây báo nhầm OFFLINE).
+    def __init__(self, session, url_su_kien, post_fn, gate_id=1, lay_trang_thai_fn=None, on_cache_sync=None):
+        # Session riêng cho luồng nền (ping + gửi bù + sync cache) vì requests.Session không an toàn khi 2 luồng
+        # dùng chung, NHƯNG dùng chung HTTPAdapter (pool urllib3, an toàn đa luồng) với session chính.
         import requests
         self.session = requests.Session()
         self.session.headers.update(session.headers)
         for tien_to in ("https://", "http://"):
             self.session.mount(tien_to, session.get_adapter(tien_to))
         self.url_su_kien, self.post = url_su_kien, post_fn
+        self.gate_id = gate_id
+        self.lay_trang_thai_fn = lay_trang_thai_fn
+        self.on_cache_sync = on_cache_sync
         goc = url_su_kien.rsplit("/api/", 1)[0]
-        self.url_health, self.url_ping_db = goc + "/api/health", goc + "/api/ping-db"
+        self.url_health = goc + "/api/health"
+        self.url_ping_db = goc + "/api/ping-db"
+        self.url_cache_sync = goc + "/api/edge/cache-sync"
+        self.url_heartbeat = goc + "/api/edge/heartbeat"
         self._khoa_tt = threading.Lock()
         # Khớp với ft_log.db: nếu phiên trước chết lúc đang mất mạng thì giữ False để đóng MASKED_FAULT khi có mạng lại
         self.online = nk.trang_thai_mo("mang") is None
-        self.luc_hoat_dong, self._luc_ping_db = time.time(), 0.0
+        self.luc_hoat_dong = time.time()
+        self._luc_ping_db = 0.0
+        self._luc_dong_bo = 0.0
+        self._cache_etag = None
+        cu_cache = doc_json(getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json"))
+        self._profile_hash = cu_cache.get("profile_hash") if isinstance(cu_cache, dict) else None
+        self._ban_cong = threading.Event()              # Priority Scheduling: nhường đường khi có xe quẹt thẻ
         self._dang_gui = threading.Lock()
         self._dung = threading.Event()
         threading.Thread(target=self._chay, daemon=True).start()
+
+    @contextmanager
+    def uu_tien_cong(self):
+        """Đặt cờ ưu tiên cao khi xe đang đứng trước cổng để luồng gui_bu tạm nhường mạng & DB (Lecture 3.2)."""
+        self._ban_cong.set()
+        try:
+            yield
+        finally:
+            self._ban_cong.clear()
 
     # ---------------------------------------------------- trạng thái
     def co_hoat_dong(self):
@@ -274,7 +388,8 @@ class KetNoiServer:
                 if vua_co_lai or nk.trang_thai_mo("mang") is not None:
                     nk.da_sua("mang", "có lại kết nối server")
                 self._giu_am_db()
-                self.gui_bu()
+                da_xa = self.gui_bu()
+                self._dong_bo_va_nhip_tim(ep=bool(vua_co_lai or da_xa or self._luc_dong_bo == 0.0))
             else:
                 self.danh_dau_mat_mang(ly_do)
             self._dung.wait(PING_GIAY)
@@ -288,6 +403,8 @@ class KetNoiServer:
     def _giu_am_db(self):
         """Truy vấn nhẹ SELECT 1 qua /api/ping-db: Neon không ngủ + pool của server không bị làm mới → lượt quẹt
         đầu tiên sau lúc vắng xe không chậm thêm ~0,75 s. Chỉ khi trạm còn hoạt động (config.py)."""
+        if self._ban_cong.is_set():
+            return
         bay_gio = time.time()
         if (not cf.GIU_AM_DB_GIAY or bay_gio - self._luc_ping_db < cf.GIU_AM_DB_GIAY
                 or bay_gio - self.luc_hoat_dong > cf.GIU_AM_DB_TRONG_GIAY):
@@ -297,6 +414,125 @@ class KetNoiServer:
             self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
         except Exception:                               # noqa: BLE001 – chỉ là giữ ấm, lỗi thì thôi
             pass
+
+    def _canh_bao_hau_kiem(self, gioi_han=10):
+        """Lấy các lượt offline cần hậu kiểm (lệch kết quả cục bộ vs server hoặc lỗi cố định da_gui=2)."""
+        try:
+            with _db_hang_doi() as c:
+                dong = c.execute(
+                    "SELECT event_id, ket_qua_cuc_bo, ket_qua_server, da_gui FROM hang_doi "
+                    "WHERE da_gui = 2 OR (da_gui = 1 AND ket_qua_server IS NOT NULL AND ket_qua_server != ket_qua_cuc_bo) "
+                    "ORDER BY ts DESC LIMIT ?",
+                    (gioi_han,),
+                ).fetchall()
+            return [
+                {
+                    "event_id": eid,
+                    "note": (f"Server từ chối nhận ({kq_sv}), cục bộ {kq_cb}" if dg == 2
+                             else f"Lệch kết quả: cục bộ {kq_cb} ≠ server {kq_sv}"),
+                }
+                for eid, kq_cb, kq_sv, dg in dong
+            ]
+        except Exception:                               # noqa: BLE001
+            return []
+
+    def dong_bo_cache(self):
+        """Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector khuôn mặt từ Neon về bộ đệm cục bộ bằng ETag."""
+        if self._ban_cong.is_set():
+            return False
+        hdr = {"If-None-Match": self._cache_etag} if self._cache_etag else {}
+        prm = {"known_profile_hash": self._profile_hash} if self._profile_hash else {}
+        try:
+            r = self.session.get(self.url_cache_sync, headers=hdr, params=prm, timeout=PING_TIMEOUT)
+            if r.status_code == 304:
+                self._cache_etag = r.headers.get("ETag") or self._cache_etag
+                return False
+            if r.status_code != 200:
+                return False
+            self._cache_etag = r.headers.get("ETag") or self._cache_etag
+            d = r.json()
+            if not isinstance(d, dict):
+                return False
+            tep_cache = getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json")
+        except Exception:                               # noqa: BLE001
+            return False
+
+        da_cap_nhat = False
+        if d.get("profiles_modified") and isinstance(d.get("cards"), dict):
+            self._profile_hash = d.get("profile_hash") or self._profile_hash
+            ghi_json(tep_cache, {
+                "profile_hash": self._profile_hash,
+                "face_threshold": d.get("face_threshold", 35.0),
+                "cards": d["cards"],
+                "updated_at": time.time(),
+            })
+            da_cap_nhat = True
+            if callable(self.on_cache_sync):
+                try:
+                    self.on_cache_sync()
+                except Exception:                       # noqa: BLE001
+                    pass
+
+        # Khi hàng đợi offline đã rỗng và cổng đang rảnh, đồng bộ trạng thái xe trong bãi từ server về Pi
+        if isinstance(d.get("inside_uids"), list) and self.so_cho_gui() == 0 and not self._ban_cong.is_set():
+            try:
+                cache_hien = doc_json(tep_cache)
+                cards_map = (cache_hien.get("cards") if isinstance(cache_hien, dict) else None) or {}
+                trong_moi = {
+                    str(u).strip().upper(): (cards_map.get(str(u).strip().upper()) or {}).get("plate_number")
+                    for u in d["inside_uids"] if u
+                }
+                if doc_json("trong_bai_server.json") != trong_moi:
+                    ghi_json("trong_bai_server.json", trong_moi)
+            except Exception:                           # noqa: BLE001
+                pass
+        return da_cap_nhat
+
+    def gui_nhip_tim(self):
+        """Đẩy trạng thái thiết bị, hàng đợi, MTTF/MTTR/Availability và cảnh báo hậu kiểm lên Web Admin (Bước 6–7)."""
+        if self._ban_cong.is_set():
+            return
+        try:
+            tt_hw = self.lay_trang_thai_fn() if callable(self.lay_trang_thai_fn) else {}
+            cam_b = tt_hw.get("camera_bien", True)
+            cam_m = tt_hw.get("camera_mat", None)
+            rfid_ok = tt_hw.get("rfid", True)
+            suy_giam = (cam_b is False) or (cam_m is False) or (rfid_ok is False)
+            che_do = "OFFLINE" if not self.online else ("DEGRADED" if suy_giam else "ONLINE")
+            tc = _tom_tat_tin_cay()
+            payload = {
+                "gate_id": self.gate_id,
+                "online_mode": che_do,
+                "camera_bien_ok": cam_b,
+                "camera_mat_ok": cam_m,
+                "rfid_ok": rfid_ok,
+                "queue_depth": self.so_cho_gui(),
+                "masked_faults": tc["masked_faults"],
+                "failures": tc["failures"],
+                "mttf_s": tc["mttf_s"],
+                "mttr_s": tc["mttr_s"],
+                "availability_pct": tc["availability_pct"],
+                "service_availability_pct": tc["service_availability_pct"],
+                "stage_ms": tc["stage_ms"],
+                "audit_alerts": self._canh_bao_hau_kiem(),
+            }
+            self.session.post(self.url_heartbeat, json=payload, timeout=PING_TIMEOUT)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _dong_bo_va_nhip_tim(self, ep=False):
+        if self._ban_cong.is_set():
+            return
+        chu_ky = getattr(cf, "DONG_BO_CACHE_GIAY", 60)
+        bay_gio = time.time()
+        if not ep:
+            if not chu_ky or bay_gio - self._luc_dong_bo < chu_ky:
+                return
+            if bay_gio - self.luc_hoat_dong > cf.GIU_AM_DB_TRONG_GIAY:
+                return
+        self._luc_dong_bo = bay_gio
+        self.dong_bo_cache()
+        self.gui_nhip_tim()
 
     # ---------------------------------------------------- hàng đợi
     def xep_hang(self, payload, ket_qua_cuc_bo):
@@ -317,16 +553,18 @@ class KetNoiServer:
         quá SO_LAN_LOI_TOI_DA lần) → đánh dấu da_gui=2 (cần hậu kiểm) rồi gửi tiếp các lượt sau."""
         import requests
         if not self._dang_gui.acquire(blocking=False):
-            return
+            return 0
         try:
+            if self._ban_cong.is_set():
+                return 0
             with _db_hang_doi() as c:
                 cho = c.execute("SELECT event_id, payload, ket_qua_cuc_bo FROM hang_doi "
                                 "WHERE da_gui=0 ORDER BY ts").fetchall()
             if not cho:
-                return
+                return 0
             gui = lech = bo = 0
             for eid, pl, kq_cb in cho:
-                if self._dung.is_set():
+                if self._dung.is_set() or self._ban_cong.is_set():
                     break
                 try:
                     data = self.post(self.session, json.loads(pl), so_lan=1)
@@ -368,5 +606,6 @@ class KetNoiServer:
                 nk.ghi("dong_bo", "INFO", f"Đã gửi bù {gui}/{len(cho)} lượt offline lên server"
                        + (f", {lech} lượt lệch kết quả" if lech else "")
                        + (f", {bo} lượt bị server từ chối nhận" if bo else ""))
+            return gui + bo
         finally:
             self._dang_gui.release()

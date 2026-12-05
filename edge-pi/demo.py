@@ -21,6 +21,7 @@ import argparse
 import csv
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import cv2
@@ -132,6 +133,8 @@ class Demo:
         self.bai_xe = doc_json(FILE_BAI_XE)
         self.mau = {the: np.load(cd["vector_mau"]) for the, cd in self.cu_dan.items()
                     if os.path.exists(cd.get("vector_mau") or "")}
+        self._pool_ai = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai_worker")
+        self.stage_cuoi = {}
         os.makedirs(THU_MUC_ANH, exist_ok=True)
         print(f"Sẵn sàng sau {time.perf_counter() - t:.1f} s | RAM tiến trình: {ram_da_dung_mb():.0f} MB | "
               f"{len(self.cu_dan)} cư dân, {len(self.bai_xe)} xe trong bãi | "
@@ -142,13 +145,22 @@ class Demo:
         cv2.imwrite(duong, anh)
         return duong
 
-    def doc_bien(self, anh=None):
+    def doc_bien(self, anh=None, kq_san=None):
+        t_c = time.perf_counter()
         anh = self.cam_bien.chup() if anh is None else anh
-        kq = self.bs.chay(anh)
-        ms = kq.get("phat_hien_bien_ms", 0) + kq.get("nhan_dang_ky_tu_ms", 0) + kq.get("hau_ky_ms", 0)
-        bien = kq["bien_so"] if kq["thay_bien"] and kq["dung_dinh_dang"] else None
-        ghi_chu = ("không thấy biển" if not kq["thay_bien"] else
-                   f"sai định dạng ({kq['bien_so']})" if not kq["dung_dinh_dang"] else "")
+        chup_ms = (time.perf_counter() - t_c) * 1000 if kq_san is None else 0.0
+        kq = kq_san if kq_san is not None else self.bs.chay(anh)
+        ms = (0.0 if kq_san is not None else
+              kq.get("phat_hien_bien_ms", 0) + kq.get("nhan_dang_ky_tu_ms", 0) + kq.get("hau_ky_ms", 0))
+        bien = kq["bien_so"] if kq.get("thay_bien") and kq.get("dung_dinh_dang") else None
+        ghi_chu = ("không thấy biển" if not kq.get("thay_bien") else
+                   f"sai định dạng ({kq['bien_so']})" if not kq.get("dung_dinh_dang") else "")
+        self._kq_bien_cuoi = {
+            "chup_ms": chup_ms,
+            "bien_ms": 0.0 if kq_san is not None else kq.get("phat_hien_bien_ms", 0.0),
+            "ky_tu_ms": 0.0 if kq_san is not None else kq.get("nhan_dang_ky_tu_ms", 0.0),
+            "spec_hit": kq_san is not None,
+        }
         return anh, bien, ms, ghi_chu
 
     def lay_mat(self, anh=None):
@@ -156,7 +168,14 @@ class Demo:
         v = self.km.vector(anh)
         return anh, v, self.km.thoi_gian_ms
 
-    def xe_vao(self, the):
+    def _song_song_bat(self):
+        try:
+            import config as _cf
+            return bool(getattr(_cf, "SONG_SONG_AI", True))
+        except Exception:
+            return True
+
+    def xe_vao(self, the, anh_bien_san=None, kq_bien_san=None):
         t0 = time.perf_counter()
         gio = datetime.now().strftime("%Y%m%d_%H%M%S")
         cd = self.cu_dan.get(the)
@@ -164,10 +183,32 @@ class Demo:
             return self.ket_thuc("VAO", the, "-", "", "", None, None, "-", "TU_CHOI", "thẻ không hợp lệ", t0)
         if the in self.bai_xe:
             return self.ket_thuc("VAO", the, cd["ten"], "", "", None, None, "-", "TU_CHOI", "thẻ đang có xe trong bãi", t0)
-        anh_b, bien, ms_b, ghi_chu = self.doc_bien()
-        # 1 camera: biển số và mặt lấy từ cùng 1 khung hình
-        anh_m, v, ms_m = self.lay_mat(anh_b if self.mot_cam else None)
-        print(f"     biển {ms_b:.0f} ms: {bien or ghi_chu} | mặt {ms_m:.0f} ms")
+
+        t_chup = time.perf_counter()
+        anh_b = anh_bien_san if anh_bien_san is not None else self.cam_bien.chup()
+        anh_m = anh_b if self.mot_cam else self.cam_mat.chup()
+        chup_ms = (time.perf_counter() - t_chup) * 1000
+
+        if kq_bien_san is None and self._song_song_bat():
+            # Chạy đồng thời Biển số và Khuôn mặt trên 4 nhân Cortex-A72 (Lecture 3.2 Concurrency)
+            fut_b = self._pool_ai.submit(self.doc_bien, anh_b)
+            fut_m = self._pool_ai.submit(self.lay_mat, anh_m)
+            _, bien, ms_b, ghi_chu = fut_b.result()
+            _, v, ms_m = fut_m.result()
+        else:
+            _, bien, ms_b, ghi_chu = self.doc_bien(anh_b, kq_san=kq_bien_san)
+            _, v, ms_m = self.lay_mat(anh_m)
+
+        self.stage_cuoi = {
+            "chup_ms": round(chup_ms, 1),
+            "bien_ms": round(self._kq_bien_cuoi.get("bien_ms", 0.0), 1),
+            "ky_tu_ms": round(self._kq_bien_cuoi.get("ky_tu_ms", 0.0), 1),
+            "mat_ms": round(ms_m, 1),
+            "mang_ms": 0.0,
+            "spec_hit": int(bool(kq_bien_san is not None)),
+        }
+        nhan_spec = " [ĐỌC TRƯỚC]" if kq_bien_san is not None else ""
+        print(f"     biển {ms_b:.0f} ms{nhan_spec}: {bien or ghi_chu} | mặt {ms_m:.0f} ms")
         if v is None:
             return self.ket_thuc("VAO", the, cd["ten"], bien or "", "", None, None, "-", "TU_CHOI",
                                  "không thấy mặt, nhìn vào camera rồi quẹt lại", t0)
@@ -193,7 +234,7 @@ class Demo:
         ghi_json(FILE_BAI_XE, self.bai_xe)
         return self.ket_thuc("VAO", the, cd["ten"], bien or "", bien_luu, s_dk, None, "-", "CHO_VAO", ly_do, t0)
 
-    def xe_ra(self, the):
+    def xe_ra(self, the, anh_bien_san=None, kq_bien_san=None):
         t0 = time.perf_counter()
         gio = datetime.now().strftime("%Y%m%d_%H%M%S")
         cd = self.cu_dan.get(the, {"ten": "-"})
@@ -201,17 +242,40 @@ class Demo:
         if luot is None:                                    # UID_ra != UID_vào
             return self.ket_thuc("RA", the, cd["ten"], "", "", None, None, "-", "TU_CHOI", "thẻ chưa có lượt vào", t0)
 
-        # Luồng chính: biển số
-        anh_b, bien, ms_b, ghi_chu = self.doc_bien()
+        # Luồng chính: biển số (tận dụng kết quả đọc trước nếu có)
+        t_chup = time.perf_counter()
+        anh_b = anh_bien_san if anh_bien_san is not None else self.cam_bien.chup()
+        chup_ms = (time.perf_counter() - t_chup) * 1000
+        _, bien, ms_b, ghi_chu = self.doc_bien(anh_b, kq_san=kq_bien_san)
         self.luu_anh(f"{gio}_{the}_ra_bien.jpg", anh_b)
         bien_vao = chuan_hoa_bien(luot.get("bien_so", ""))
         s_bs = sim_bs(bien, bien_vao) if bien and bien_vao else None
-        print(f"     biển {ms_b:.0f} ms: {bien or ghi_chu}" + (f", Sim_BS = {s_bs:.3f}" if s_bs is not None else ""))
+        nhan_spec = " [ĐỌC TRƯỚC]" if kq_bien_san is not None else ""
+        print(f"     biển {ms_b:.0f} ms{nhan_spec}: {bien or ghi_chu}" + (f", Sim_BS = {s_bs:.3f}" if s_bs is not None else ""))
         if s_bs is not None and s_bs >= NGUONG_BS:
+            self.stage_cuoi = {
+                "chup_ms": round(chup_ms, 1),
+                "bien_ms": round(self._kq_bien_cuoi.get("bien_ms", 0.0), 1),
+                "ky_tu_ms": round(self._kq_bien_cuoi.get("ky_tu_ms", 0.0), 1),
+                "mat_ms": 0.0,
+                "mang_ms": 0.0,
+                "spec_hit": int(bool(kq_bien_san is not None)),
+            }
             return self.cho_ra(the, cd, bien, luot, s_bs, None, "bien_so", t0)
 
         # Luồng dự phòng: khuôn mặt, so với vector mẫu của chủ thẻ
-        anh_m, v, ms_m = self.lay_mat()
+        t_cm = time.perf_counter()
+        anh_m = anh_b if self.mot_cam else self.cam_mat.chup()
+        chup_ms += (time.perf_counter() - t_cm) * 1000 if not self.mot_cam else 0.0
+        _, v, ms_m = self.lay_mat(anh_m)
+        self.stage_cuoi = {
+            "chup_ms": round(chup_ms, 1),
+            "bien_ms": round(self._kq_bien_cuoi.get("bien_ms", 0.0), 1),
+            "ky_tu_ms": round(self._kq_bien_cuoi.get("ky_tu_ms", 0.0), 1),
+            "mat_ms": round(ms_m, 1),
+            "mang_ms": 0.0,
+            "spec_hit": int(bool(kq_bien_san is not None)),
+        }
         self.luu_anh(f"{gio}_{the}_ra_mat.jpg", anh_m)
         v_mau = self.mau.get(the)
         s_km = sim_km(v, v_mau) if v is not None and v_mau is not None else None
@@ -238,6 +302,8 @@ class Demo:
         return kq
 
     def dong(self):
+        if getattr(self, "_pool_ai", None) is not None:
+            self._pool_ai.shutdown(wait=False)
         self.cam_bien.dong()
         if not self.mot_cam:
             self.cam_mat.dong()

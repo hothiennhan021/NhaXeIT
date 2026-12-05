@@ -58,3 +58,29 @@ SERVER_TIMEOUT_GIAY = 3.0
 GIU_AM_DB_GIAY = 60
 GIU_AM_DB_TRONG_GIAY = 1800
 
+# ------------------------------------------------------------------ tối ưu V2 (0đ phần cứng)
+# 1. Giảm MTTR camera (Lecture 4): mở lại nóng sau khi lỏng cáp chỉ chờ phơi sáng ngắn thay vì 3 s lúc bật máy
+CAMERA_MO_LAI_DOI_GIAY = 0.4
+
+# 2. Mô hình ký tự OCR: None = tự đọc imgsz từ metadata.yaml của model NCNN (vd 320/416), mặc định 640
+IMGSZ_KY_TU = None
+
+# 3. Song song hóa trên 4 nhân Cortex-A72 (Lecture 3.2 Concurrency & Định luật Amdahl)
+SONG_SONG_AI = True
+SO_LUONG_MOI_MO_HINH = 2       # 2 luồng biển số + 2 luồng khuôn mặt = vừa khít 4 nhân Cortex-A72
+
+# 4. Đọc trước suy đoán biển số khi xe tiến vào vùng nhìn trước lúc quẹt thẻ (Lecture 3.2 Speculation)
+DOC_TRUOC_BIEN_SO = True
+DOC_TRUOC_TTL_GIAY = 1.8       # kết quả đọc trước có hiệu lực tối đa bao nhiêu giây
+DOC_TRUOC_CHU_KY_GIAY = 0.25   # chu kỳ dò chuyển động ROI khi trạm đang rảnh
+DOC_TRUOC_NGUONG_CHUYEN_DONG = 4.0
+
+# 5. Bảo vệ thẻ nhớ microSD NAND Flash bằng RAMDISK /dev/shm (Lecture 5 Embedded FS)
+DUNG_RAMDISK = True
+SO_ANH_RAM_TOI_DA = 120        # giới hạn vòng đệm trên /dev/shm (~15–20 MB RAM trong tổng 4 GB)
+
+# 6. Đồng bộ bộ nhớ đệm biên (ETag) & gửi Telemetry chịu lỗi Bước 6–7 lên Web Admin
+FILE_EDGE_CACHE = "edge_cache_server.json"
+DONG_BO_CACHE_GIAY = 60
+
+

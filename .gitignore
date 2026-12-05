@@ -53,6 +53,7 @@ cu_dan.json
 the_rfid.json
 bai_xe*.json
 trong_bai_server.json
+edge_cache_server.json
 vector_mau/
 anh_demo/
 anh_phat_lai/
