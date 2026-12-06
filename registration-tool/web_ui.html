@@ -143,15 +143,27 @@
 
 <script>
 const $ = id => document.getElementById(id);
+const LOCAL_TOKEN = "__LOCAL_SESSION_TOKEN__";
 let anh = [];            // {ten, data (dataURL JPEG/PNG)}
+let phienAnh = 0;        // tăng mỗi khi bộ ảnh hoặc tên người đổi để hủy kết quả tính cũ
 let tuThe = [];          // danh sách 20 tư thế từ server
 let ketQua = null;
 let luong = null;
+let soDangTinh = 0;
+
+function huyKetQuaCu() {
+  phienAnh++;
+  ketQua = null;
+  $("khungKetQua").classList.add("an");
+  $("btnTinh").disabled = anh.length === 0;
+}
 
 async function goi(phuongThuc, duong, body) {
+  const hdrs = {"X-Local-Token": LOCAL_TOKEN};
+  if (body) hdrs["Content-Type"] = "application/json";
   const r = await fetch(duong, {
     method: phuongThuc,
-    headers: body ? {"Content-Type": "application/json"} : {},
+    headers: hdrs,
     body: body ? JSON.stringify(body) : undefined,
   });
   const d = await r.json().catch(() => ({detail: r.statusText}));
@@ -187,13 +199,13 @@ function veLuoi() {
     const img = document.createElement("img"); img.src = a.data; img.title = a.ten;
     const c = document.createElement("figcaption"); c.textContent = a.ten;
     const x = document.createElement("button"); x.className = "x"; x.textContent = "✕";
-    x.onclick = () => { anh.splice(i, 1); veLuoi(); capNhatHuongDan(); };
+    x.onclick = () => { anh.splice(i, 1); huyKetQuaCu(); veLuoi(); capNhatHuongDan(); };
     f.append(img, x, c); l.appendChild(f);
   });
   $("soAnh").textContent = anh.length + " ảnh";
   $("btnTinh").disabled = anh.length === 0;
 }
-function xoaHet() { anh = []; ketQua = null; $("khungKetQua").classList.add("an"); veLuoi(); capNhatHuongDan(); }
+function xoaHet() { anh = []; huyKetQuaCu(); veLuoi(); capNhatHuongDan(); }
 
 // ---------------------------------------------------------- Webcam (ảnh raw)
 async function dsCamera() {
@@ -234,11 +246,13 @@ function chup() {
   const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext("2d").drawImage(v, 0, 0);       // ảnh raw, KHÔNG lật gương (giống camera ở cổng)
   anh.push({ten: String(n + 1).padStart(2, "0") + ".jpg", data: c.toDataURL("image/jpeg", 0.95), cam: true});
+  huyKetQuaCu();
   veLuoi(); capNhatHuongDan();
   document.activeElement?.blur?.();
 }
 function chupLai() {
   for (let i = anh.length - 1; i >= 0; i--) if (anh[i].cam) { anh.splice(i, 1); break; }
+  huyKetQuaCu();
   veLuoi(); capNhatHuongDan();
   document.activeElement?.blur?.();
 }
@@ -259,6 +273,7 @@ async function themFile(files) {
     const data = await new Promise((ok, loi) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = loi; r.readAsDataURL(f); });
     anh.push({ten: f.name, data});
   }
+  huyKetQuaCu();
   veLuoi();
 }
 $("chonFile").onchange = e => { themFile(e.target.files); e.target.value = ""; };
@@ -270,6 +285,9 @@ vt.ondrop = e => { e.preventDefault(); vt.classList.remove("keo"); themFile(e.da
 
 // ---------------------------------------------------------- Tính & gửi
 async function tinh() {
+  const phienLucGui = ++phienAnh;
+  soDangTinh++;
+  ketQua = null; $("khungKetQua").classList.add("an");
   $("btnTinh").disabled = true; $("nhatKy").classList.add("an");
   thongBao("tbTinh", "ok", `Đang tính vector cho ${anh.length} ảnh… (lần đầu phải nạp mô hình, chờ vài giây)`);
   try {
@@ -277,14 +295,19 @@ async function tinh() {
       ten: $("ten").value, so_vector: +$("soVector").value, luu_may: $("luuMay").checked,
       anh: anh.map(a => ({ten: a.ten, data: a.data})),
     });
+    if (phienLucGui !== phienAnh) return;   // bộ ảnh đã thay đổi trong lúc chờ tính -> bỏ kết quả cũ
     ketQua = d.du_lieu;
     thongBao("tbTinh", "ok", `Xong: ${ketQua.face_embeddings.length} vector × ${ketQua.dim} chiều từ ${ketQua.so_anh_dung}/${ketQua.tong_anh} ảnh.`);
     $("nhatKy").textContent = d.nhat_ky; $("nhatKy").classList.remove("an");
     $("khungKetQua").classList.remove("an");
   } catch (e) {
+    if (phienLucGui !== phienAnh) return;
     ketQua = null; $("khungKetQua").classList.add("an");
     thongBao("tbTinh", "err", e.message);
-  } finally { $("btnTinh").disabled = anh.length === 0; }
+  } finally {
+    soDangTinh = Math.max(0, soDangTinh - 1);
+    if (phienLucGui === phienAnh || soDangTinh === 0) $("btnTinh").disabled = anh.length === 0;
+  }
 }
 function taiJson() {
   if (!ketQua) return;
@@ -322,6 +345,7 @@ async function dangKyMoi() {
   } catch (e) { thongBao("tbServer", "err", e.message); }
 }
 
+$("ten").oninput = huyKetQuaCu;
 khoiDong(); veLuoi();
 </script>
 </body>

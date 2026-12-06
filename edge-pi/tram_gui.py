@@ -14,6 +14,7 @@ Chạy trên desktop của Pi (VNC) hoặc từ SSH thêm DISPLAY=:0:
 Khung hình xem trước TẠM DỪNG trong lúc xử lý 1 lượt (để thời gian đo giống tram.py).
 """
 import io
+import os
 import queue
 import signal
 import sys
@@ -21,8 +22,13 @@ import threading
 import time
 import tkinter as tk
 
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
 import cv2
 import numpy as np
+
+cv2.setNumThreads(2)
 
 import tram as tr                     # tram.py đã tự chdir về thư mục dự án
 import config as cf
@@ -49,7 +55,7 @@ class GhiRaHaiNoi(io.TextIOBase):
 class TramGUI:
     def __init__(self, root, a):
         self.root, self.a = root, a
-        self.q_log, self.q_the = queue.Queue(), queue.Queue()
+        self.q_log, self.q_the = queue.Queue(), queue.Queue(maxsize=8)
         self.ban, self.dang_dong, self.san_sang = True, False, False
         self.tb_dong, self.barrier_mo_luc = ("NHÀ XE IT", "Đang khởi động..."), None
         self._ve_cho = None
@@ -150,12 +156,12 @@ class TramGUI:
         def mo():
             with khoa_gui:
                 the_he[0] += 1
-                self.barrier_mo_luc = time.time()
+                self.barrier_mo_luc = time.monotonic()
             mo_goc()
             with khoa_gui:
                 the_he[0] += 1
                 if self.barrier_mo_luc is None:
-                    self.barrier_mo_luc = time.time()
+                    self.barrier_mo_luc = time.monotonic()
 
         def dong(*a, **k):                              # chi_khi=... từ hẹn giờ tự đóng của phan_cung
             with khoa_gui:
@@ -169,25 +175,41 @@ class TramGUI:
 
         tb.hien, b.mo, b.dong = hien, mo, dong       # Timer tự đóng gọi self.dong → cũng qua bản bọc
 
+    def _dua_vao_hang_the(self, ma):
+        try:
+            self.q_the.put_nowait((time.monotonic(), ma))
+        except queue.Full:
+            print(f"[HÀNG ĐỢI] Quá tải hàng đợi thẻ, không phục vụ được lượt {ma}", flush=True)
+            if getattr(self, "tram", None):
+                self.tram._an_toan("ghi do_tre.csv", self.tram.ghi_do_tre,
+                                   self.tram.chieu, ma, "", "LOI", "hàng đợi thẻ đầy", 0, "KHONG")
+
     def nghe_the(self):
-        """Thẻ thật (hoặc gõ ở terminal khi giả lập) → hàng đợi chung với nút trên cửa sổ."""
+        """Thẻ thật (hoặc gõ ở terminal khi giả lập) → hàng đợi có giới hạn chung với nút trên cửa sổ."""
         while not self.dang_dong:
             uid = self.tram.dau_doc.doc(0.1)
             if uid:
-                self.q_the.put(uid)
+                self._dua_vao_hang_the(uid)
 
     def tho(self):
-        """1 luồng xử lý duy nhất: mỗi lúc chỉ 1 lượt, đúng thứ tự quẹt."""
+        """1 luồng xử lý duy nhất: mỗi lúc chỉ 1 lượt, đúng thứ tự quẹt; tự bỏ lượt cũ kẹt quá 5 s."""
         while not self.dang_dong:
             try:
-                uid = self.q_the.get(timeout=0.1)
+                muc = self.q_the.get(timeout=0.1)
             except queue.Empty:
-                if self._ve_cho and time.time() >= self._ve_cho:
+                if self._ve_cho and time.monotonic() >= self._ve_cho:
                     self.tram.tb.hien("NHÀ XE IT", tr.CHO)
                     self._ve_cho = None
                 continue
-            if uid is None:
+            if muc is None or (isinstance(muc, tuple) and muc[1] is None):
                 break
+            ts_quet, uid = muc if isinstance(muc, tuple) else (time.monotonic(), muc)
+            cho_ms = (time.monotonic() - ts_quet) * 1000.0
+            if cho_ms > 5000.0:
+                print(f"[HÀNG ĐỢI] Bỏ lượt quẹt cũ {uid} (đã chờ {cho_ms / 1000:.1f} s lúc cổng đang bận)")
+                self.tram._an_toan("ghi do_tre.csv", self.tram.ghi_do_tre,
+                                   self.tram.chieu, uid, "", "LOI", "quá hạn chờ hàng đợi > 5 s", cho_ms, "KHONG")
+                continue
             self.ban = True
             try:
                 self.tram.xu_ly(uid)
@@ -198,14 +220,14 @@ class TramGUI:
                 self.tram.barrier.dong()
                 self.tram.tb.hien("LỖI HỆ THỐNG", "Quẹt lại thẻ")
             self.ban = False
-            self._ve_cho = time.time() + cf.THONG_BAO_GIU_GIAY
+            self._ve_cho = time.monotonic() + cf.THONG_BAO_GIU_GIAY
 
     # ------------------------------------------------------------ cửa sổ
     def quet(self, ma):
         ma = ma.strip()
         self.o_the.delete(0, "end")
         if ma and self.san_sang:
-            self.q_the.put(ma)
+            self._dua_vao_hang_the(ma)
 
     def ghi(self, s):
         tag = ("dat" if ("CHO VÀO" in s or "CHO RA" in s) else "tu_choi" if "TỪ CHỐI" in s
@@ -237,8 +259,8 @@ class TramGUI:
                 "xu_ly" if d1.startswith("ĐANG") else "cho")
         self.o_tb1.configure(text=d1, bg=MAU_TB[loai])
         self.o_tb2.configure(text=d2, bg=MAU_TB[loai])
-        if self.barrier_mo_luc:
-            con = max(0.0, cf.BARRIER_MO_GIAY - (time.time() - self.barrier_mo_luc))
+        if self.barrier_mo_luc is not None:
+            con = max(0.0, cf.BARRIER_MO_GIAY - (time.monotonic() - self.barrier_mo_luc))
             self.o_barrier.configure(text=f"BARRIER: MỞ  ({con:.1f} s)", bg="#1f7a1f")
         else:
             self.o_barrier.configure(text="BARRIER: ĐÓNG", bg="#8b0000")
@@ -252,8 +274,8 @@ class TramGUI:
                     tk.Button(self.o_nut, text=f"{ma} {cd['ten']}" + (f" ({gui})" if gui != ma else ""),
                               command=lambda m=gui: self.quet(m)).pack(fill="x", pady=1)
                 self.o_thiet_bi.configure(text=self.thiet_bi)
-            if time.time() - self._luc_tt > 1.0:
-                self._luc_tt = time.time()
+            if time.monotonic() - self._luc_tt > 1.0:
+                self._luc_tt = time.monotonic()
                 self.cap_nhat_trang_thai()
             bai = self.tram.xe_trong_bai()
             self.o_bai.configure(text=("Xe trong bãi (theo trạm):\n" if self.tram.server else "Xe trong bãi:\n")
@@ -300,6 +322,9 @@ class TramGUI:
         if tt.get("rfid") is False:
             dong.append("✖ Đầu đọc thẻ hỏng – dùng nút quẹt thẻ ảo")
             mau = "#8b0000"
+        if tt.get("barrier") is False:
+            dong.append("✖ Servo barrier lỗi kết nối GPIO")
+            mau = "#9a6a00" if mau == "#1f7a1f" else mau
         self.o_trang_thai.configure(text="\n".join(dong), bg=mau)
         st = getattr(self.tram, "stage_cuoi", None) or {}
         muc = [("Chụp", st.get("chup_ms")), ("Biển", st.get("bien_ms")),
@@ -330,7 +355,15 @@ class TramGUI:
             return
         self._da_thoat = True
         self.dang_dong = True
-        self.q_the.put(None)
+        while not self.q_the.empty():
+            try:
+                self.q_the.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self.q_the.put_nowait((0.0, None))
+        except queue.Full:
+            pass
         time.sleep(0.2)
         try:
             if getattr(self, "tram", None):
@@ -352,6 +385,7 @@ def main():
     ap.add_argument("--toan-man-hinh", action="store_true", help="phủ kín màn hình khi demo (Esc để thoát)")
     tr.them_tuy_chon_server(ap)
     a = ap.parse_args()
+    tr.giu_khoa_don_thuc()
     try:
         root = tk.Tk()
     except tk.TclError:

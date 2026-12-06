@@ -30,26 +30,64 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # Luôn chạy trong thư mục dự án (systemd, cron hay gọi từ chỗ khác đều được)
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.getcwd())
 
 import config as cf                                   # noqa: E402
 import nhat_ky_loi as nk                              # noqa: E402
 import phan_cung as pc                                # noqa: E402
-from luu_tru import doc_json, ghi_json, thu_muc_ramdisk, don_vong_dem_tep  # noqa: E402
+from luu_tru import (                                 # noqa: E402
+    KHOA_TRONG_BAI,
+    doc_json,
+    don_vong_dem_tep,
+    ghi_json,
+    tang_phien_trong_bai,
+    thu_muc_ramdisk,
+)
 
 FILE_THE_RFID = "the_rfid.json"
 FILE_TRONG_BAI_SERVER = "trong_bai_server.json"   # chế độ --server + chiều tu_dong: thẻ nào đang ở trong
+_TEP_KHOA_TRAM = None
 
 # Lý do (demo.py) → dòng 2 của thông báo cho người gửi xe
 LY_DO_HIEN = [
     ("thẻ không hợp lệ", "Thẻ không hợp lệ"),
     ("đang có xe trong bãi", "Thẻ đang có xe trong bãi"),
     ("không thấy mặt", "Nhìn vào camera rồi quẹt lại"),
+    ("không đúng chủ thẻ", "Khuôn mặt không khớp chủ thẻ"),
     ("chưa có lượt vào", "Thẻ chưa có lượt vào"),
+    ("khác xe đăng ký", "Biển xe ra khác xe đăng ký"),
     ("đều không đạt", "Biển số và khuôn mặt không khớp"),
 ]
 CHO = "MỜI QUẸT THẺ"
+
+
+def giu_khoa_don_thuc(duong="/tmp/nhaxe_tram.lock"):
+    """Khóa độc quyền tiến trình trạm trên Linux (flock): nếu dịch vụ systemd đang chạy mà người dùng bấm
+    nhầm thêm biểu tượng Desktop / chay_tram.sh, bản thứ hai thoát êm (mã 0) thay vì tranh camera/SPI."""
+    global _TEP_KHOA_TRAM
+    if os.name != "posix" or _TEP_KHOA_TRAM is not None:
+        return
+    try:
+        import fcntl
+        fp = open(duong, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            fp.close()
+            print(f"[TRẠM] Đã có tiến trình trạm đang chạy (giữ {duong}) → thoát an toàn mã 0.", flush=True)
+            raise SystemExit(0)
+        fp.seek(0)
+        fp.truncate()
+        fp.write(f"{os.getpid()}\n")
+        fp.flush()
+        _TEP_KHOA_TRAM = fp
+    except SystemExit:
+        raise
+    except Exception:                                 # noqa: BLE001
+        pass
 
 
 def ly_do_hien(ly_do):
@@ -154,31 +192,65 @@ def tao_tram_ai(cam_bien, cam_mat):
 
 
 class BoDocTruocBienSo:
-    """Đọc trước suy đoán (Speculation – Lecture 3.2): khi trạm đang rảnh và camera phát hiện xe vừa tiến vào
-    vùng nhìn (ROI chuyển động rồi ổn định), chạy trước YOLO biển số và giữ kết quả trong TTL ~1,8 s.
-    Lúc người lái vươn tay quẹt thẻ RFID, kết quả đã có sẵn trong bộ nhớ đệm (0 ms suy luận trên đường găng)."""
+    """Đọc trước suy đoán có kiểm chứng thẻ khung (Speculation + Tag Verification – Lecture 3.2):
+    khi trạm đang rảnh, barrier đã đóng ổn định và camera phát hiện xe vừa tiến vào vùng nhìn, chạy trước YOLO
+    biển số và giữ trong TTL ~1,8 s. Lúc quẹt thẻ RFID, đối chiếu vùng biển số với khung hiện tại (< 0,3 ms):
+    khớp vị trí thì commit ngay (0 ms suy luận trên đường găng), lệch xe (nối đuôi/đổi biển) thì squash để đọc lại."""
 
-    def __init__(self, cam_bien, mo_hinh_bs, co_dang_ban):
+    def __init__(self, cam_bien, mo_hinh_bs, co_dang_ban, barrier=None):
         self.cam = cam_bien
         self.bs = mo_hinh_bs
         self.dang_ban = co_dang_ban
+        self.barrier = barrier
         self._khoa = threading.Lock()
         self._dung = threading.Event()
-        self._dem = None                # (mono_ts, anh_bgr, kq_dict)
+        self._dem = None                # (mono_ts_chup, anh_bgr, kq_dict)
         self._roi_truoc = None
         self._vua_chuyen_dong = False
         threading.Thread(target=self._vong_lap, daemon=True, name="doc_truoc_bs").start()
 
-    def lay(self):
+    def _thiet_bi_san_sang(self):
+        if not getattr(self.cam, "ok", True):
+            return False
+        if self.barrier is not None:
+            if hasattr(self.barrier, "dang_mo") and self.barrier.dang_mo():
+                return False
+            luc_dong = getattr(self.barrier, "luc_dong_cuoi", 0.0)
+            if luc_dong > 0 and (time.monotonic() - luc_dong) < 1.0:
+                return False
+        return True
+
+    def _cong_ranh(self):
+        return (not self.dang_ban.is_set()) and self._thiet_bi_san_sang()
+
+    def lay(self, anh_hien_tai):
         ttl = float(getattr(cf, "DOC_TRUOC_TTL_GIAY", 1.8))
+        sai_khac_max = float(getattr(cf, "DOC_TRUOC_SAI_KHAC_HOP_TOI_DA", 28.0))
         with self._khoa:
             if self._dem is None:
                 return None, None
-            ts, anh, kq = self._dem
+            ts, anh_san, kq = self._dem
             self._dem = None
-        if time.monotonic() - ts <= ttl and kq.get("thay_bien") and kq.get("dung_dinh_dang"):
-            return anh, kq
-        return None, None
+        if (anh_hien_tai is None or anh_san is None or anh_hien_tai.shape != anh_san.shape
+                or time.monotonic() - ts > ttl or not (kq.get("thay_bien") and kq.get("dung_dinh_dang"))):
+            return None, None
+        khung = kq.get("khung")
+        if not khung or len(khung) != 4:
+            return None, None
+        x1, y1, x2, y2 = khung
+        c_san = anh_san[y1:y2, x1:x2]
+        c_moi = anh_hien_tai[y1:y2, x1:x2]
+        if c_san.size == 0 or c_moi.size != c_san.size:
+            return None, None
+        import cv2
+        import numpy as np
+        g1 = cv2.cvtColor(cv2.resize(c_san, (64, 32)), cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(cv2.resize(c_moi, (64, 32)), cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(g1, g2)
+        # Kiểm tra đồng thời độ lệch trung bình VÀ phân vị 95% cục bộ (bắt cả trường hợp 2 biển chỉ khác 1–2 chữ số)
+        if float(np.mean(diff)) > min(sai_khac_max, 18.0) or float(np.percentile(diff, 95)) > 45.0:
+            return None, None
+        return anh_san, kq
 
     def xoa(self):
         with self._khoa:
@@ -193,9 +265,13 @@ class BoDocTruocBienSo:
         chu_ky = float(getattr(cf, "DOC_TRUOC_CHU_KY_GIAY", 0.25))
         nguong = float(getattr(cf, "DOC_TRUOC_NGUONG_CHUYEN_DONG", 4.0))
         while not self._dung.wait(chu_ky):
-            if self.dang_ban.is_set() or not getattr(self.cam, "ok", True):
+            if not self._thiet_bi_san_sang():
+                self.xoa()
+                continue
+            if self.dang_ban.is_set():
                 continue
             try:
+                ts_chup = time.monotonic()
                 anh = self.cam.chup()
                 h, w = anh.shape[:2]
                 vung = anh[int(h * 0.15): int(h * 0.85), int(w * 0.15): int(w * 0.85)]
@@ -208,12 +284,12 @@ class BoDocTruocBienSo:
                 co_chuyen_dong = sai_khac >= nguong
                 can_chay = co_chuyen_dong or self._vua_chuyen_dong
                 self._vua_chuyen_dong = co_chuyen_dong
-                if not can_chay or self.dang_ban.is_set():
+                if not can_chay or not self._cong_ranh():
                     continue
                 kq = self.bs.chay(anh)
-                if kq.get("thay_bien") and kq.get("dung_dinh_dang") and not self.dang_ban.is_set():
+                if kq.get("thay_bien") and kq.get("dung_dinh_dang") and self._cong_ranh():
                     with self._khoa:
-                        self._dem = (time.monotonic(), anh, kq)
+                        self._dem = (ts_chup, anh, kq)
             except Exception:                             # noqa: BLE001
                 pass
 
@@ -237,6 +313,7 @@ class Tram:
         self._khoa_cache_sv = threading.Lock()
         self._cache_sv_cards = {}
         self._cache_sv_face_thresh = 35.0
+        self._cache_sv_synced = False
         if getattr(a, "server", False):
             import main_edge as me                               # nạp trễ: chỉ chế độ server cần requests
             self.me = me
@@ -273,7 +350,7 @@ class Tram:
         self.ai.km.vector(cm.chup() if self.hai_cam else anh)
         print(f"Đã chạy mồi mô hình ({(time.perf_counter() - t) * 1000:.0f} ms)")
 
-        self.giam_sat = cl.GiamSat(cb, cm, self.hai_cam, self.dau_doc)
+        self.giam_sat = cl.GiamSat(cb, cm, self.hai_cam, self.dau_doc, barrier=self.barrier)
         if self.server:
             self.nap_cache_server()
             self.ket_noi = cl.KetNoiServer(
@@ -287,7 +364,7 @@ class Tram:
         else:
             self.ket_noi = None
         if getattr(cf, "DOC_TRUOC_BIEN_SO", True):
-            self.bo_doc_truoc = BoDocTruocBienSo(self.ai.cam_bien, self.ai.bs, self._dang_xu_ly)
+            self.bo_doc_truoc = BoDocTruocBienSo(self.ai.cam_bien, self.ai.bs, self._dang_xu_ly, barrier=self.barrier)
         # Trạm sẵn sàng: nếu lần trước tiến trình chết (chay_tram.sh ghi FAILURE) thì đây là FIXED
         nk.da_sua("tien_trinh", "trạm khởi động lại xong, sẵn sàng phục vụ")
         nk.mo_phien("server" if self.server else "tại trạm")
@@ -319,6 +396,7 @@ class Tram:
             }
         with self._khoa_cache_sv:
             self._cache_sv_cards = cards_ram
+            self._cache_sv_synced = bool(d.get("synced_from_server") or ("profile_hash" in d))
             try:
                 self._cache_sv_face_thresh = float(d.get("face_threshold", 35.0))
             except (TypeError, ValueError):
@@ -335,7 +413,8 @@ class Tram:
     def xe_trong_bai(self):
         """{mã hiển thị: biển số} – chế độ tại trạm lấy từ bai_xe.json, chế độ server từ bộ nhớ cục bộ."""
         if self.server:
-            return doc_json(FILE_TRONG_BAI_SERVER)
+            with KHOA_TRONG_BAI:
+                return doc_json(FILE_TRONG_BAI_SERVER)
         return {t: l.get("bien_so") for t, l in list(self.ai.bai_xe.items())}   # luồng xử lý có thể đang sửa
 
     # ------------------------------------------------------------ tiện ích
@@ -388,7 +467,6 @@ class Tram:
 
         self._dang_xu_ly.set()
         try:
-            anh_san, kq_san = self.bo_doc_truoc.lay() if self.bo_doc_truoc else (None, None)
             if cd is not None and cd.get("khoa"):               # S-06: thẻ bị khoá
                 kq, ly_do = "TU_CHOI", "thẻ bị khoá"
                 self.stage_cuoi = {}
@@ -396,8 +474,10 @@ class Tram:
                 dong2 = "Thẻ bị khoá"
             else:
                 try:
-                    kq = (self.ai.xe_vao(the, anh_bien_san=anh_san, kq_bien_san=kq_san) if chieu == "vao"
-                          else self.ai.xe_ra(the, anh_bien_san=anh_san, kq_bien_san=kq_san))
+                    anh_hien_tai = self.ai.cam_bien.chup()
+                    _, kq_san = self.bo_doc_truoc.lay(anh_hien_tai) if self.bo_doc_truoc else (None, None)
+                    kq = (self.ai.xe_vao(the, anh_bien_san=anh_hien_tai, kq_bien_san=kq_san) if chieu == "vao"
+                          else self.ai.xe_ra(the, anh_bien_san=anh_hien_tai, kq_bien_san=kq_san))
                     self.stage_cuoi = dict(getattr(self.ai, "stage_cuoi", {}) or {})
                 except self.cl.CameraLoi as e:                   # camera đang tự mở lại
                     print(f"[CAMERA] {e}")
@@ -407,6 +487,8 @@ class Tram:
                 ly_do = self.ai.ly_do_cuoi
                 dong2 = ly_do_hien(ly_do)
         finally:
+            if self.bo_doc_truoc:
+                self.bo_doc_truoc.xoa()
             self._dang_xu_ly.clear()
 
         if kq in ("CHO_VAO", "CHO_RA"):
@@ -435,24 +517,43 @@ class Tram:
         return (anh if anh is not None else anh_mat), (anh_mat if anh_mat is not None else anh)
 
     def quyet_dinh_cuc_bo(self, uid, tt, bang=None):
-        """MODULE DỰ PHÒNG khi mất server: ưu tiên bộ nhớ đệm đã đồng bộ tự động từ Neon (edge_cache_server.json),
-        nếu thẻ chưa có trong bộ đệm đồng bộ thì rơi về dữ liệu cục bộ (the_rfid.json → cu_dan.json → vector_mau)."""
+        """MODULE DỰ PHÒNG khi mất server:
+        - Nếu trạm đã từng đồng bộ với Neon (edge_cache_server.json có synced_from_server), dùng bộ đệm này làm
+          nguồn chân lý duy nhất (thẻ đã xóa/thu hồi trên server sẽ bị từ chối ngay, KHÔNG rơi về cu_dan.json cũ).
+        - Chỉ khi trạm chưa từng kết nối server lần nào mới dùng dữ liệu gán tĩnh (the_rfid.json → cu_dan.json)."""
         from khuon_mat import sim_km
         uid_hoa = str(uid).strip().upper()
+        chieu_luot = tt.get("chieu")
+        bien_doc = tt.get("plate") or ""
 
         with self._khoa_cache_sv:
             cd_sv = self._cache_sv_cards.get(uid_hoa)
             nguong_km_pct = self._cache_sv_face_thresh
+            da_dong_bo_sv = getattr(self, "_cache_sv_synced", False)
+
+        # Kiểm tra chống quay vòng thẻ (Anti-Passback) khi trạm cấu hình làn cố định (--chieu vao / --chieu ra)
+        if self.chieu in ("vao", "ra"):
+            with KHOA_TRONG_BAI:
+                trong_hien = doc_json(FILE_TRONG_BAI_SERVER)
+            if self.chieu == "vao" and uid_hoa in trong_hien:
+                return {"result": "DENIED", "reason": "Xe đang được ghi nhận trong bãi (cục bộ)", "auth": "OFFLINE_CACHE"}
+            if self.chieu == "ra" and da_dong_bo_sv and uid_hoa not in trong_hien:
+                return {"result": "DENIED", "reason": "Thẻ chưa có lượt vào hợp lệ (cục bộ)", "auth": "OFFLINE_CACHE"}
 
         if cd_sv is not None:
             ten_cd = cd_sv["full_name"]
             can_ho = cd_sv.get("apartment") or ""
             if cd_sv.get("status") != "active":
                 return {"result": "DENIED", "reason": "Thẻ đang bị khóa (cục bộ)", "user": ten_cd, "apartment": can_ho}
-            sim_bs_val = self.me.ty_le_bien(cd_sv.get("plate_number"), tt["plate"])
+            bien_dk_sv = cd_sv.get("plate_number") or ""
+            sim_bs_val = self.me.ty_le_bien(bien_dk_sv, bien_doc)
             if sim_bs_val >= self.me.NGUONG_BIEN_SERVER:
                 return {"result": "ALLOWED", "reason": "Biển số khớp (cache biên)", "user": ten_cd,
                         "apartment": can_ho, "sim_bs": sim_bs_val, "auth": "OFFLINE_CACHE"}
+            if (chieu_luot == "ra" and bien_dk_sv and bien_doc
+                    and self.me.la_bien_vn(bien_doc) and sim_bs_val < self.me.NGUONG_BIEN_XUNG_DOT):
+                return {"result": "DENIED", "reason": f"Biển xe ra ({bien_doc}) khác xe đăng ký ({bien_dk_sv})",
+                        "user": ten_cd, "apartment": can_ho, "sim_bs": sim_bs_val, "auth": "OFFLINE_CACHE"}
             v = tt["face_vec"]
             if v is None and tt.get("anh_mat") is not None:
                 tt["face_vec"] = v = self.ai.km.vector(tt["anh_mat"])
@@ -460,15 +561,18 @@ class Tram:
                     tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
             embs = cd_sv.get("embeddings") or []
             if v is not None and embs:
-                s = max(sim_km(v, mau) for mau in embs)
-                if s * 100.0 >= nguong_km_pct:
-                    return {"result": "ALLOWED", "reason": f"Khuôn mặt khớp (cache biên, {s * 100:.1f}%)",
+                s_pct = round(float(max(sim_km(v, mau) for mau in embs)) * 100.0, 2)
+                if s_pct >= nguong_km_pct:
+                    return {"result": "ALLOWED", "reason": f"Khuôn mặt khớp (cache biên, {s_pct:.1f}%)",
                             "user": ten_cd, "apartment": can_ho, "sim_bs": sim_bs_val,
-                            "sim_km": round(s * 100.0, 2), "auth": "OFFLINE_CACHE"}
-                return {"result": "DENIED", "reason": f"Biển số lệch ({sim_bs_val}%) & khuôn mặt không khớp ({s * 100:.1f}%)"}
+                            "sim_km": s_pct, "auth": "OFFLINE_CACHE"}
+                return {"result": "DENIED", "reason": f"Biển số lệch ({sim_bs_val}%) & khuôn mặt không khớp ({s_pct:.1f}%)"}
             return {"result": "DENIED", "reason": f"Biển số không khớp ({sim_bs_val}%) và thiếu dữ liệu mặt"}
 
-        # Dự phòng cấp 2: dữ liệu gán tĩnh trên Pi (khi chưa từng kết nối server)
+        if da_dong_bo_sv:
+            return {"result": "DENIED", "reason": "Thẻ không hợp lệ hoặc đã thu hồi (cache biên)", "auth": "OFFLINE_CACHE"}
+
+        # Dự phòng cấp 2: dữ liệu gán tĩnh trên Pi (chỉ dùng khi trạm chưa từng đồng bộ server lần nào)
         self.ai.nap_lai_cu_dan()
         ma = (bang if bang is not None else self._bang_the_rfid()).get(uid_hoa)
         cd = self.ai.cu_dan.get(ma) if ma else None
@@ -476,10 +580,15 @@ class Tram:
             return {"result": "DENIED", "reason": "Thẻ không hợp lệ (cục bộ)"}
         if cd.get("khoa"):
             return {"result": "DENIED", "reason": "Thẻ đang bị khóa (cục bộ)", "user": cd["ten"]}
-        sim_bs = self.me.ty_le_bien(cd.get("bien_so"), tt["plate"])     # cùng công thức Levenshtein với server
+        bien_dk_cb = cd.get("bien_so") or ""
+        sim_bs = self.me.ty_le_bien(bien_dk_cb, bien_doc)               # cùng công thức Levenshtein với server
         if sim_bs >= self.me.NGUONG_BIEN_SERVER:
             return {"result": "ALLOWED", "reason": "Biển số khớp (cục bộ)", "user": cd["ten"],
                     "sim_bs": sim_bs, "auth": "OFFLINE_CACHE"}
+        if (chieu_luot == "ra" and bien_dk_cb and bien_doc
+                and self.me.la_bien_vn(bien_doc) and sim_bs < self.me.NGUONG_BIEN_XUNG_DOT):
+            return {"result": "DENIED", "reason": f"Biển xe ra ({bien_doc}) khác xe đăng ký ({bien_dk_cb})",
+                    "user": cd["ten"], "sim_bs": sim_bs, "auth": "OFFLINE_CACHE"}
         v = tt["face_vec"]
         if v is None and tt.get("anh_mat") is not None:        # server mode chưa lấy mặt (biển rõ) → lấy bù & lưu vào tt
             tt["face_vec"] = v = self.ai.km.vector(tt["anh_mat"])
@@ -487,11 +596,11 @@ class Tram:
                 tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
         mau = self.ai.mau.get(ma)
         if v is not None and mau is not None:
-            s = sim_km(v, mau)
-            if s >= 0.35:
-                return {"result": "ALLOWED", "reason": f"Khuôn mặt khớp (cục bộ, {s:.2f})", "user": cd["ten"],
-                        "sim_bs": sim_bs, "sim_km": s * 100, "auth": "OFFLINE_CACHE"}
-            return {"result": "DENIED", "reason": f"Biển số lệch ({sim_bs}%) & khuôn mặt không khớp ({s:.2f})"}
+            s_pct = round(float(sim_km(v, mau)) * 100.0, 2)
+            if s_pct >= 35.0:
+                return {"result": "ALLOWED", "reason": f"Khuôn mặt khớp (cục bộ, {s_pct:.1f}%)", "user": cd["ten"],
+                        "sim_bs": sim_bs, "sim_km": s_pct, "auth": "OFFLINE_CACHE"}
+            return {"result": "DENIED", "reason": f"Biển số lệch ({sim_bs}%) & khuôn mặt không khớp ({s_pct:.1f}%)"}
         return {"result": "DENIED", "reason": f"Biển số không khớp ({sim_bs}%) và không thấy mặt"}
 
     def goi_y_bien(self, uid, ma):
@@ -520,10 +629,19 @@ class Tram:
         """Luồng chính: Pi đọc biển/mặt rồi gửi server, server quyết định (main_edge.py).
         Mất server → module dự phòng quyết_định_cục_bộ, xếp hàng đợi, gửi bù khi có mạng (Module A/B + Switch)."""
         t0 = time.perf_counter()
+        ts_su_kien = time.time()
         self.ket_noi.co_hoat_dong()
-        trong = doc_json(FILE_TRONG_BAI_SERVER)
-        chieu = self.chieu if self.chieu != "tu_dong" else ("ra" if uid in trong else "vao")
+        if self.chieu == "tu_dong" and not os.path.exists(FILE_TRONG_BAI_SERVER) and self.ket_noi.online:
+            # Nếu người dùng vừa chạy rm -f trong_bai_server.json trước buổi test, đồng bộ nhanh trạng thái từ server
+            try:
+                self.ket_noi.dong_bo_cache()
+            except Exception:
+                pass
+        with KHOA_TRONG_BAI:
+            trong_dau = doc_json(FILE_TRONG_BAI_SERVER)
+        chieu = self.chieu if self.chieu != "tu_dong" else ("ra" if uid in trong_dau else "vao")
         huong = "IN" if chieu == "vao" else "OUT"
+        che_do_lan = "auto" if self.chieu == "tu_dong" else "fixed"
         bang = bang if bang is not None else self._bang_the_rfid()
         ten_the = bang.get(uid, "")
         if not ten_the:
@@ -536,18 +654,16 @@ class Tram:
         self._dang_xu_ly.set()
         try:
             with self.ket_noi.uu_tien_cong():
-                anh_san, kq_san = self.bo_doc_truoc.lay() if self.bo_doc_truoc else (None, None)
                 t_chup = time.perf_counter()
                 anh, anh_mat = self.chup_an_toan()
                 chup_ms = (time.perf_counter() - t_chup) * 1000
-                if anh is None and anh_san is not None:
-                    anh = anh_mat = anh_san
-                if anh is None:                                      # cả 2 camera hỏng: không che giấu được
+                if anh is None:                                      # cả 2 camera hỏng: tuyệt đối không dùng khung cũ
                     self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
                     return self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, "LOI",
                                          "cả 2 camera hỏng", (time.perf_counter() - t0) * 1000, "KHONG")
+                _, kq_san = self.bo_doc_truoc.lay(anh) if self.bo_doc_truoc else (None, None)
                 tt = self.me.thu_thap(
-                    anh_san if kq_san is not None else anh,
+                    anh,
                     anh_mat,
                     self.ai.bs,
                     self.ai.km,
@@ -556,7 +672,8 @@ class Tram:
                     pool_ai=getattr(self.ai, "_pool_ai", None),
                 )
                 tt["anh_mat"] = anh_mat
-                payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
+                tt["chieu"] = chieu
+                payload = self.me.tao_payload(uid, huong, self.gate_id, tt, lane_mode=che_do_lan, occurred_at=ts_su_kien)
 
                 data = None
                 mang_ms = 0.0
@@ -564,13 +681,23 @@ class Tram:
                     t_mang = time.perf_counter()
                     try:
                         data = self.goi_server(uid, payload)
+                        bien_dk_sv = data.get("plate_registered") or ""
+                        xung_dot_bien_ra = (
+                            chieu == "ra"
+                            and bien_dk_sv
+                            and tt.get("plate")
+                            and self.me.la_bien_vn(tt["plate"])
+                            and self.me.ty_le_bien(bien_dk_sv, tt["plate"]) < self.me.NGUONG_BIEN_XUNG_DOT
+                        )
                         if (tt.get("bo_mat") and data.get("result") == "DENIED" and not data.get("face_used")
-                                and "plate_registered" in data and data.get("status") != "ignored"):
+                                and "plate_registered" in data and data.get("status") != "ignored"
+                                and not xung_dot_bien_ra):
                             print("[FACE]  Server báo lệch biển và chưa có mặt → lấy vector mặt, gửi lại")
                             tt["face_vec"] = self.ai.km.vector(anh_mat)
                             tt["stage_ms"]["mat_ms"] = round(float(getattr(self.ai.km, "thoi_gian_ms", 0.0)), 1)
                             if tt["face_vec"] is not None:
-                                payload = self.me.tao_payload(uid, huong, self.gate_id, tt)
+                                payload = self.me.tao_payload(uid, huong, self.gate_id, tt,
+                                                              lane_mode=che_do_lan, occurred_at=ts_su_kien)
                                 data = self.goi_server(uid, payload)
                         mang_ms = (time.perf_counter() - t_mang) * 1000
                     except PermissionError as e:
@@ -592,6 +719,8 @@ class Tram:
                     print(f"[CỤC BỘ] {data['result']} | {data['reason']}")
                     auth = "OFFLINE_CACHE"
         finally:
+            if self.bo_doc_truoc:
+                self.bo_doc_truoc.xoa()
             self._dang_xu_ly.clear()
 
         st = dict(tt.get("stage_ms") or {})
@@ -599,6 +728,7 @@ class Tram:
         st["mang_ms"] = round(mang_ms, 1)
         self.stage_cuoi = st
 
+        ly_do_ket_qua = data.get("reason") or data.get("message") or ("Cho qua" if data["result"] == "ALLOWED" else "Server từ chối")
         nhan = " (DỰ PHÒNG)" if auth != "ALPR_PRIMARY" else ""
         if data["result"] == "ALLOWED":
             self.barrier.mo()
@@ -611,22 +741,37 @@ class Tram:
         else:
             ms = (time.perf_counter() - t0) * 1000
             kq = "TU_CHOI"
-            self.tb.hien("TỪ CHỐI" + (" (OFFLINE)" if auth == "OFFLINE_CACHE" else ""),
-                         data["reason"] or "Server từ chối")
+            self.tb.hien("TỪ CHỐI" + (" (OFFLINE)" if auth == "OFFLINE_CACHE" else ""), ly_do_ket_qua)
         print(f"    quẹt thẻ → {'lệnh mở barrier' if kq != 'TU_CHOI' else 'quyết định'}: {ms:.0f} ms [{auth}]")
 
-        # ---- sổ sách: làm SAU khi barrier đã mở
+        # ---- sổ sách: làm SAU khi barrier đã mở (không ảnh hưởng độ trễ mở cổng)
+        if kq == "TU_CHOI" or auth == "OFFLINE_CACHE":
+            gio_anh = datetime.fromtimestamp(ts_su_kien).strftime("%Y%m%d_%H%M%S")
+            self._an_toan("lưu ảnh bằng chứng", self.ai.luu_anh, f"{gio_anh}_{uid}_{chieu}_{kq.lower()}.jpg", anh)
         if auth == "OFFLINE_CACHE":
             if payload.get("face_embedding") is None and tt.get("face_vec") is not None:
                 payload["face_embedding"] = tt["face_vec"].tolist()
             self._an_toan("xếp hàng đợi offline", self.ket_noi.xep_hang, payload, data["result"])
-        if kq != "TU_CHOI":
-            if chieu == "vao":
-                trong[uid] = tt["plate"] or None
-            else:
-                trong.pop(uid, None)
-            self._an_toan(f"ghi {FILE_TRONG_BAI_SERVER}", ghi_json, FILE_TRONG_BAI_SERVER, trong)
-        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, kq, data["reason"], ms, auth, st)
+
+        def _cap_nhat_trong_bai():
+            with KHOA_TRONG_BAI:
+                tang_phien_trong_bai()
+                trong_hien = doc_json(FILE_TRONG_BAI_SERVER)
+                if auth != "OFFLINE_CACHE" and "is_inside" in data:
+                    if data["is_inside"]:
+                        trong_hien[uid] = tt["plate"] or data.get("plate_registered") or None
+                    else:
+                        trong_hien.pop(uid, None)
+                    ghi_json(FILE_TRONG_BAI_SERVER, trong_hien)
+                elif kq != "TU_CHOI":
+                    if chieu == "vao":
+                        trong_hien[uid] = tt["plate"] or None
+                    else:
+                        trong_hien.pop(uid, None)
+                    ghi_json(FILE_TRONG_BAI_SERVER, trong_hien)
+
+        self._an_toan(f"ghi {FILE_TRONG_BAI_SERVER}", _cap_nhat_trong_bai)
+        self._an_toan("ghi do_tre.csv", self.ghi_do_tre, chieu, uid, ten_the, kq, ly_do_ket_qua, ms, auth, st)
 
     COT_DO_TRE = [
         "thoi_gian", "chieu", "uid", "the", "ket_qua", "ly_do", "ms_quet_den_barrier", "auth_method",
@@ -664,7 +809,7 @@ class Tram:
         while True:
             uid = self.dau_doc.doc(0.1)
             if uid is None:
-                if ve_cho_luc and time.time() >= ve_cho_luc:
+                if ve_cho_luc and time.monotonic() >= ve_cho_luc:
                     self.tb.hien("NHÀ XE IT", CHO)
                     ve_cho_luc = None
                 continue
@@ -676,7 +821,7 @@ class Tram:
                 traceback.print_exc()
                 self.barrier.dong()                          # lỗi thì barrier đứng yên ở trạng thái đóng
                 self.tb.hien("LỖI HỆ THỐNG", "Quẹt lại thẻ")
-            ve_cho_luc = time.time() + cf.THONG_BAO_GIU_GIAY
+            ve_cho_luc = time.monotonic() + cf.THONG_BAO_GIU_GIAY
 
     def dong(self, binh_thuong=True):
         # Dừng bộ đọc trước, giám sát & gửi bù TRƯỚC khi đóng phiên và tắt thiết bị (không ghi nhầm FAILURE lúc đang tắt)
@@ -712,6 +857,7 @@ def main():
     ap.add_argument("--cam-mat", type=kieu_cam, default=cf.CAM_MAT, help="camera khuôn mặt; none = dùng chung")
     them_tuy_chon_server(ap)
     a = ap.parse_args()
+    giu_khoa_don_thuc()
 
     # systemctl stop gửi SIGTERM → đổi thành KeyboardInterrupt để chạy khối finally (đóng barrier)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))

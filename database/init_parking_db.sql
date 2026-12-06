@@ -42,14 +42,12 @@ CREATE TABLE IF NOT EXISTS vehicles (
 CREATE TABLE IF NOT EXISTS face_embeddings (
     face_id SERIAL PRIMARY KEY,
     user_id INT REFERENCES users(user_id) ON DELETE CASCADE,
-    embedding vector(512) NOT NULL,               -- 512 chiều trích xuất từ FaceNet
+    embedding vector(512) NOT NULL,               -- 512 chiều trích xuất từ ArcFace / MobileFaceNet (buffalo_sc)
     image_path VARCHAR(255),                      -- Đường dẫn ảnh mẫu khuôn mặt
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Index tăng tốc tìm kiếm vector theo thuật toán HNSW (Cosine Distance)
-CREATE INDEX IF NOT EXISTS idx_face_embeddings_hnsw 
-ON face_embeddings USING hnsw (embedding vector_cosine_ops);
+-- Index phục vụ tra cứu vector theo cư dân (mỗi cư dân <= 5 vector nên lọc trực tiếp theo user_id là tối ưu nhất)
 
 -- 6. Bảng GATES: Quản lý các cổng vào/ra (Edge Gateways)
 CREATE TABLE IF NOT EXISTS gates (
@@ -112,7 +110,8 @@ CREATE INDEX IF NOT EXISTS idx_face_embeddings_user ON face_embeddings(user_id);
 CREATE INDEX IF NOT EXISTS idx_cards_user ON cards(user_id);
 CREATE INDEX IF NOT EXISTS idx_vehicles_card ON vehicles(card_id);
 CREATE INDEX IF NOT EXISTS idx_vehicles_user ON vehicles(user_id);
-CREATE INDEX IF NOT EXISTS idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vehicles_plate_norm ON vehicles(REGEXP_REPLACE(UPPER(plate_number), '[^A-Z0-9]', '', 'g'));
 
 -- 10. Bảng EDGE_TELEMETRY: lưu trạng thái sức khỏe, MTTF/MTTR/Availability và cảnh báo hậu kiểm từ trạm biên (Release V2)
 CREATE TABLE IF NOT EXISTS edge_telemetry (

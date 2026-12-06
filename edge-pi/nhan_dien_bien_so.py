@@ -44,7 +44,15 @@ class CameraNen:
     Giải mã liên tục 1280x720 ở luồng nền làm 2 mô hình chậm thêm ~60-100 ms mỗi cái
     (đo trên Pi 4 ngày 19/11/2026), nên chỉ giải mã khi thật sự cần."""
     def __init__(self, chi_so=0, doi_giay=3.0):
-        self.cap = cv2.VideoCapture(chi_so, cv2.CAP_V4L2)
+        backend = cv2.CAP_V4L2 if os.name == "posix" else cv2.CAP_ANY
+        self.cap = cv2.VideoCapture(chi_so, backend)
+        for ten_prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+            prop = getattr(cv2, ten_prop, None)
+            if prop is not None:
+                try:
+                    self.cap.set(prop, 2000)
+                except Exception:
+                    pass
         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)     # C270: tối đa 1280x720
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -53,7 +61,9 @@ class CameraNen:
             self.cap.release()
             raise SystemExit("Không mở được camera. Kiểm tra: ls /dev/video*")
         self.co_khung, self.chay_tiep = False, True
-        self.luc_khung = 0.0                # lúc grab thành công gần nhất (giám sát camera treo/rút)
+        self._da_giai_phong = False
+        self.luc_khung = 0.0                # epoch giây lúc grab gần nhất (ghi mốc sự kiện ft_log.db)
+        self.luc_khung_mono = 0.0           # đồng hồ đơn điệu monotonic (chống nhảy giờ NTP khi phát hiện treo)
         self.khoa = threading.Lock()
         threading.Thread(target=self._doc, daemon=True).start()
         doi_giay = max(0.05, float(doi_giay))
@@ -76,29 +86,45 @@ class CameraNen:
     def _doc(self):
         while self.chay_tiep:
             with self.khoa:
+                if not self.chay_tiep or self._da_giai_phong:
+                    break
                 ok = self.cap.grab()        # chờ khung mới, không giải mã
+                if not self.chay_tiep and not self._da_giai_phong:
+                    self._da_giai_phong = True
+                    self.cap.release()
+                    break
             if ok:
                 self.co_khung = True
                 self.luc_khung = time.time()
+                self.luc_khung_mono = time.monotonic()
             else:
                 time.sleep(0.01)
 
     def chup(self):
-        with self.khoa:                     # chờ tối đa 1 khung (~33 ms)
+        lay = self.khoa.acquire(timeout=1.5)  # giới hạn chờ tối đa 1,5 s để CameraDuPhong chuyển mạch ngay nếu V4L2 grab kẹt
+        if not lay:
+            raise SystemExit("Camera không phản hồi quá 1,5 s khi chụp khung hình")
+        try:
+            if self._da_giai_phong:
+                raise SystemExit("Camera đã đóng")
             ok, f = self.cap.retrieve()     # giải mã khung vừa lấy
+        finally:
+            self.khoa.release()
         if not ok:
             raise SystemExit("Không đọc được khung hình từ camera")
         return f
 
     def dong(self):
-        """Dừng luồng grab rồi nhả camera TRONG khoá: không release lúc luồng khác đang grab/retrieve
-        (giải phóng bộ đệm đang dùng có thể làm tiến trình chết SIGSEGV). Camera treo hẳn thì sau 2 s vẫn nhả."""
+        """Dừng luồng grab rồi nhả camera TRONG khoá: tuyệt đối không gọi cap.release() ngoài khoá khi luồng
+        _doc còn kẹt trong ioctl V4L2 (sẽ gây SIGSEGV bộ đệm mmap); khi grab() thoát, _doc sẽ tự nhả thiết bị."""
         self.chay_tiep = False
         lay = self.khoa.acquire(timeout=2.0)
-        try:
-            self.cap.release()
-        finally:
-            if lay:
+        if lay:
+            try:
+                if not self._da_giai_phong:
+                    self._da_giai_phong = True
+                    self.cap.release()
+            finally:
                 self.khoa.release()
 
 
@@ -127,9 +153,10 @@ def tach_dong(hop):
         tb_d = (c1[:, -1:] - c1[:, k - 1]) / (n - k)
         std_d = np.sqrt(np.maximum((c2[:, -1:] - c2[:, k - 1]) / (n - k) - tb_d ** 2, 0))
         kc = ys[:, k] - ys[:, k - 1]
-        diem = kc - (std_t + std_d)
-        a, j = np.unravel_index(int(np.argmax(diem)), diem.shape)
-        if kc[a, j] > 0.6 * cao and max(std_t[a, j], std_d[a, j]) < 0.3 * cao:
+        hop_le = (kc > 0.6 * cao) & (np.maximum(std_t, std_d) < 0.3 * cao)
+        if np.any(hop_le):
+            diem = np.where(hop_le, kc - (std_t + std_d), -np.inf)
+            a, j = np.unravel_index(int(np.argmax(diem)), diem.shape)
             t, kk = goc[a], k[j]
             dong = [tt[a, :kk], tt[a, kk:]]
     if dong is None:

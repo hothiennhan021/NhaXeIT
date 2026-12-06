@@ -24,7 +24,7 @@ Hệ thống gồm trạm biên **Raspberry Pi 4 Model B** (SoC Broadcom BCM2711
 | [`database/`](./database/) | Lược đồ `init_parking_db.sql` (8 bảng PostgreSQL + `pgvector` trên Neon) và các bản migration chỉ mục/telemetry | Nhóm Web / DB |
 | [`registration-tool/`](./registration-tool/) | Trạm đăng ký khuôn mặt chạy cục bộ (`tram_dang_ky.py`, `web_ui.py`) trích xuất vector 512 chiều gửi lên server | Nhóm AI |
 | [`hardware/`](./hardware/) | Sơ đồ đấu nối chân Pi 4 (Header J8, nguồn rời Servo, SPI0, 2 Webcam USB) và hình ảnh thi công sa bàn | Nhóm Phần cứng |
-| [`docs/`](./docs/) | Báo cáo tiến độ, phân tích nâng cấp [`BAO_CAO_NANG_CAP_V2.md`](./docs/BAO_CAO_NANG_CAP_V2.md), báo cáo cuối kỳ và slide thuyết trình | Cả nhóm |
+| [`docs/`](./docs/) | Báo cáo tiến độ, báo cáo kiến trúc nâng cấp [`BAO_CAO_NANG_CAP_V2.md`](./docs/BAO_CAO_NANG_CAP_V2.md), sổ tay phần việc & trình bày cuối kỳ của Nhân ([`PHAN_CONG_VA_TRINH_BAY_HO_THIEN_NHAN.md`](./docs/PHAN_CONG_VA_TRINH_BAY_HO_THIEN_NHAN.md)), hướng dẫn nạp Pi [`Huong_Dan_Nap_Code_Raspberry_Pi_V2.pdf`](./Huong_Dan_Nap_Code_Raspberry_Pi_V2.pdf) | Cả nhóm (AI & Kiến trúc V2: Hồ Thiện Nhân) |
 
 ## Hướng dẫn thành viên đẩy code lên repo
 

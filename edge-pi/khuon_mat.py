@@ -56,18 +56,39 @@ class NhanDienKhuonMat:
                     so_luong = getattr(_cf, "SO_LUONG_MOI_MO_HINH", None)
             except Exception:
                 so_luong = None
+        sess_opts = None
         if so_luong:
-            os.environ.setdefault("OMP_NUM_THREADS", str(int(so_luong)))
+            n_luong = max(1, int(so_luong))
+            os.environ.setdefault("OMP_NUM_THREADS", str(n_luong))
+            os.environ.setdefault("OPENBLAS_NUM_THREADS", str(n_luong))
+            try:
+                import onnxruntime as ort
+                so = ort.SessionOptions()
+                so.intra_op_num_threads = n_luong
+                so.inter_op_num_threads = 1
+                so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                sess_opts = so
+            except Exception:
+                sess_opts = None
         from insightface.app import FaceAnalysis
         self._khoa_chay = threading.Lock()
         self.app = FaceAnalysis(name=goi, providers=["CPUExecutionProvider"],
                                 allowed_modules=["detection", "recognition"])
         self.app.prepare(ctx_id=-1, det_size=det_size, det_thresh=nguong_phat_hien)
-        if so_luong:
-            for mod in getattr(self.app, "models", {}).values():
-                sess = getattr(mod, "session", None)
-                if sess is not None and hasattr(sess, "_sess_options"):
-                    pass
+        if sess_opts is not None:
+            # insightface 0.7 model_zoo.get_model không chuyển tiếp sess_options vào InferenceSession,
+            # nên gắn lại phiên ONNX với SessionOptions đã khóa cứng số luồng ngay sau bước prepare().
+            try:
+                from insightface.model_zoo.model_zoo import PickableInferenceSession
+                for mod in getattr(self.app, "models", {}).values():
+                    sess = getattr(mod, "session", None)
+                    mpath = getattr(sess, "model_path", None) or getattr(mod, "onnx_file", None)
+                    if sess is not None and mpath:
+                        mod.session = PickableInferenceSession(
+                            mpath, sess_options=sess_opts, providers=["CPUExecutionProvider"]
+                        )
+            except Exception:
+                pass
         self.app.get(np.zeros((480, 640, 3), np.uint8))       # khởi động
         self.thoi_gian_ms = 0.0
 

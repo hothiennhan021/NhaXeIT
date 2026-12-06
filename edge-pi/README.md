@@ -76,6 +76,8 @@ Tự mở khi bật Pi (chọn 1 trong 2 cách):
 | TỪ CHỐI (nền đỏ) | Thẻ không hợp lệ | thẻ chưa đăng ký (S-03) |
 | TỪ CHỐI | Thẻ đang có xe trong bãi | quẹt vào 2 lần (S-04) |
 | TỪ CHỐI | Thẻ chưa có lượt vào | quẹt ra khi chưa vào |
+| TỪ CHỐI | Biển xe ra khác xe đăng ký | xe ra mang biển VN hợp lệ khác hẳn xe đăng ký (`< 55%`) |
+| TỪ CHỐI | Khuôn mặt không khớp chủ thẻ | lúc vào lệch biển nhưng mặt không khớp chủ thẻ |
 | TỪ CHỐI | Nhìn vào camera rồi quẹt lại | lúc vào không thấy mặt |
 | TỪ CHỐI | Biển số và khuôn mặt không khớp | lúc ra biển và mặt đều không đạt (S-05) |
 | TỪ CHỐI | Thẻ bị khoá | S-06 |
@@ -87,9 +89,9 @@ Chạy khi demo / đo đạc: `bash deploy/chay_tram.sh --server` (trong desktop
 | Lỗi | Che giấu (masking) | Tự phục hồi (self-healing) | Nhật ký |
 |---|---|---|---|
 | Biển số mờ / AI biển lỗi | Server (hoặc cục bộ) dùng khuôn mặt | – | `auth_method=FACE_BACKUP` |
-| Mất mạng / server sập | Quyết định cục bộ ưu tiên `edge_cache_server.json` (đồng bộ tự động bằng `ETag` từ Neon, rơi về `cu_dan.json` nếu chưa từng nối mạng), xếp `offline_queue.db` | Ping `/api/health` 5 s, đồng bộ cache + đẩy Telemetry lên Web Admin mỗi 60 s; có mạng → gửi bù (tạm dừng nhường ưu tiên ngay khi có xe mới quẹt thẻ) | `MASKED_FAULT/FIXED mang` |
+| Mất mạng / server sập | Quyết định cục bộ dùng `edge_cache_server.json` làm nguồn chân lý (đồng bộ tự động bằng `ETag` từ Neon; chỉ rơi về `cu_dan.json` nếu trạm chưa từng nối mạng), xếp `offline_queue.db` | Ping `/api/health` 5 s, đồng bộ cache + đẩy Telemetry lên Web Admin mỗi 60 s (tự chuyển `IDLE` sau 30 phút vắng xe để tiết kiệm giờ Neon); có mạng → gửi bù (nhường ưu tiên khi có xe mới quẹt thẻ) | `MASKED_FAULT/FIXED mang` |
 | Neon ngủ sau 5 phút vắng xe | – | `/api/ping-db` mỗi 60 s khi còn hoạt động (`GIU_AM_DB_*` trong `config.py`) | – |
-| 1 camera hỏng / rút | Dùng khung của camera còn lại | Không có khung > 2 s → đóng, mở lại nóng mỗi 2 s (chờ phơi sáng ngắn `0,4 s` giúp giảm hơn một nửa `MTTR`) | `MASKED_FAULT/FIXED camera_bien\|camera_mat` |
+| 1 camera hỏng / rút | Dùng khung của camera còn lại | Không có khung > 2 s → đóng, mở lại nóng mỗi 2 s (chờ phơi sáng ngắn `0,4 s`, giảm `MTTR` camera từ `7,5 s` xuống `4,9 s`) | `MASKED_FAULT/FIXED camera_bien\|camera_mat` |
 | Cả 2 camera hỏng | Từ chối an toàn, barrier đóng | Như trên | `FAILURE/FIXED camera` |
 | RC522 hỏng / rút dây | Bảo vệ dùng nút quẹt thẻ ảo | Đọc VersionReg 2 s/lần, `MFRC522_Init` lại | `FAILURE/FIXED rfid` |
 | Tiến trình chết / nhân treo | Barrier giữ trạng thái đóng | `systemd` (`nhaxe-tram.service`) hoặc `chay_tram.sh` khởi động lại sau 2 s; phần cứng Watchdog `bcm2835_wdt` tự reset nếu treo nhân | `FAILURE/FIXED tien_trinh` |

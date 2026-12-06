@@ -6,7 +6,7 @@ Giao diện quản trị một trang [`index.html`](./index.html) viết bằng 
 
 1. **Bảng điều khiển & Giám sát Độ tin cậy Trạm biên:**
    - Thống kê trực quan tổng cư dân, thẻ hoạt động / thẻ đang khóa, xe đang trong bãi và lượt vào/ra trong ngày.
-   - Bảng **Giám Sát Trạm Biên & Độ Tin Cậy Hệ Thống (V2)** hiển thị trạng thái cổng (`ONLINE`, `CHẠY SUY GIẢM`, `OFFLINE`, `MẤT TÍN HIỆU`), sức khỏe 2 camera + RFID RC522, độ sâu hàng đợi Offline, `Availability (%)`, `MTTF`, `MTTR`, phân rã `% exe time` từng khâu AI/mạng và danh sách các lượt cần bảo vệ hậu kiểm sau đồng bộ Offline.
+   - Bảng **Giám Sát Trạm Biên & Độ Tin Cậy Hệ Thống (V2)** hiển thị trạng thái cổng (`ONLINE`, `CHẠY SUY GIẢM`, `NGHỈ TIẾT KIỆM DB (IDLE)`, `OFFLINE`, `MẤT TÍN HIỆU`), sức khỏe 2 camera + RFID RC522 + Servo barrier, độ sâu hàng đợi Offline, `Availability (%)`, `MTTF`, `MTTR`, phân rã `% exe time` từng khâu AI/mạng và danh sách cảnh báo hậu kiểm sau đồng bộ Offline (tự ngưng poll nền khi toàn bộ cổng ở chế độ `IDLE`).
 2. **Đăng ký giữ xe 1 bước:** Nhập thông tin cư dân, mã UID thẻ RFID, biển số xe và nạp tối đa 5 vector khuôn mặt 512 chiều (từ tệp `.json`/`.txt` xuất bởi `registration-tool/`).
 3. **Quản lý Cư dân, Khóa thẻ & Gỡ xe kẹt:**
    - Nút `🔒 Khóa / 🔓 Mở` cập nhật tức thì trạng thái thẻ (`active` / `locked`) qua `PATCH /api/cards/{id}/status` mà vẫn giữ nguyên toàn bộ lịch sử ra vào.

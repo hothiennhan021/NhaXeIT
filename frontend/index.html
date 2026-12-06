@@ -373,22 +373,40 @@
         const fmtPlate = p => escapeHtml((p || "").toUpperCase());
         let residentsCache = [];
 
-        // Gửi kèm ADMIN KEY cho mọi request (nhập 1 lần, lưu trong sessionStorage)
-        function getAdminKey() {
+        // Gửi kèm ADMIN KEY cho mọi request (nhập qua hộp thoại mật khẩu che ký tự, lưu trong sessionStorage)
+        let _askingKey = null;
+        async function ensureAdminKey() {
             let k = sessionStorage.getItem("ADMIN_KEY");
-            if (!k) {
-                k = prompt("Nhập ADMIN KEY để vào hệ thống:") || "";
-                sessionStorage.setItem("ADMIN_KEY", k);
-            }
-            return k;
+            if (k) return k;
+            if (_askingKey) return _askingKey;
+            _askingKey = (async () => {
+                const { value } = await Swal.fire({
+                    title: 'Xác thực Quản trị viên',
+                    input: 'password',
+                    inputLabel: 'Nhập ADMIN KEY để truy cập hệ thống quản lý bãi xe',
+                    inputPlaceholder: '••••••••••••',
+                    allowOutsideClick: false,
+                    allowEscapeKey: false,
+                    confirmButtonText: 'Đăng nhập',
+                    confirmButtonColor: '#3b82f6',
+                    inputValidator: v => (!v || !v.trim()) ? 'Vui lòng nhập ADMIN KEY!' : null
+                });
+                const key = (value || "").trim();
+                sessionStorage.setItem("ADMIN_KEY", key);
+                _askingKey = null;
+                return key;
+            })();
+            return _askingKey;
         }
         async function apiFetch(url, opts = {}) {
-            opts.headers = Object.assign({}, opts.headers, { "X-Admin-Key": getAdminKey() });
+            const adminKey = await ensureAdminKey();
+            opts.headers = Object.assign({}, opts.headers, { "X-Admin-Key": adminKey });
             const res = await fetch(url, opts);
             if (res.status === 401) {
                 sessionStorage.removeItem("ADMIN_KEY");
-                alert("Sai ADMIN KEY. Trang sẽ tải lại để nhập lại.");
+                await Swal.fire({ icon: 'error', title: 'Sai ADMIN KEY', text: 'Khóa quản trị không hợp lệ. Vui lòng nhập lại.', confirmButtonColor: '#3b82f6' });
                 location.reload();
+                throw new Error("Unauthorized");
             }
             return res;
         }
@@ -424,6 +442,7 @@
         }
 
         function renderEdgeTelemetry(gates) {
+            window._allGatesIdle = Array.isArray(gates) && gates.length > 0 && gates.every(g => (g.effective_mode || g.online_mode) === 'IDLE');
             const box = document.getElementById("edge-telemetry-container");
             if (!box) return;
             if (!gates || gates.length === 0) {
@@ -436,6 +455,8 @@
                 const mode = g.effective_mode || g.online_mode;
                 const modeBadge = mode === 'ONLINE'
                     ? '<span class="badge badge-allowed">● ONLINE</span>'
+                    : mode === 'IDLE'
+                    ? '<span class="badge bg-info text-dark">● NGHỈ TIẾT KIỆM DB (IDLE)</span>'
                     : mode === 'DEGRADED'
                     ? '<span class="badge bg-warning text-dark">● CHẠY SUY GIẢM (CHE GIẤU LỖI)</span>'
                     : mode === 'STALE'
@@ -462,9 +483,11 @@
                     ['mang_ms', 'Mạng/Server', '#10b981']
                 ];
                 const totalStage = stageKeys.reduce((acc, [k]) => acc + (Number(st[k]) || 0), 0);
+                const hasSpecRate = st.spec_hit_rate !== undefined && st.spec_hit_rate !== null && Number.isFinite(Number(st.spec_hit_rate));
+                const specNote = hasSpecRate ? `, đọc trước trúng ${escapeHtml(Number(st.spec_hit_rate).toFixed(1))}%` : '';
                 const stageHtml = totalStage > 0 ? `
                     <div class="mt-2 pt-2 border-top small">
-                        <div class="text-muted mb-1">Phân rã thời gian xử lý trung bình (<code>% exe time</code> — tổng ${Math.round(totalStage)} ms${st.spec_hit_rate !== undefined ? `, đọc trước trúng ${st.spec_hit_rate}%` : ''}):</div>
+                        <div class="text-muted mb-1">Phân rã thời gian xử lý trung bình (<code>% CPU stage</code> — tổng ${Math.round(totalStage)} ms${specNote}):</div>
                         <div class="d-flex flex-wrap gap-2">
                             ${stageKeys.filter(([k]) => Number(st[k]) > 0).map(([k, lbl, color]) => {
                                 const v = Number(st[k]);
@@ -492,6 +515,7 @@
                                 ${hwPill('Cam Biển', g.camera_bien_ok)}
                                 ${hwPill('Cam Mặt', g.camera_mat_ok)}
                                 ${hwPill('RFID RC522', g.rfid_ok)}
+                                ${g.barrier_ok === false ? hwPill('Servo Barrier', false) : ''}
                             </div>
                             <small class="text-muted">Cập nhật ${fmtDuration(g.age_s)} trước</small>
                         </div>
@@ -512,6 +536,7 @@
         async function loadDashboard() {
             try {
                 const res  = await apiFetch(`${API_BASE}/dashboard/stats`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
                 document.getElementById("stat-residents").innerText = data.total_residents;
                 document.getElementById("stat-cards").innerText     = data.active_cards;
@@ -552,6 +577,7 @@
         async function loadResidents() {
             try {
                 const res  = await apiFetch(`${API_BASE}/residents`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const list = await res.json();
                 const tbody = document.getElementById("residents-table-body");
                 if (list.length === 0) {
@@ -609,6 +635,7 @@
         async function loadLogs() {
             try {
                 const res  = await apiFetch(`${API_BASE}/logs`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const logs = await res.json();
                 const tbody = document.getElementById("logs-table-body");
                 if (logs.length === 0) {
@@ -934,7 +961,15 @@
             }
         }
 
-        window.onload = loadDashboard;
+        window.onload = () => {
+            loadDashboard();
+            setInterval(() => {
+                const dash = document.getElementById("tab-dashboard");
+                if (dash && dash.style.display !== "none" && !document.hidden && sessionStorage.getItem("ADMIN_KEY") && !window._allGatesIdle) {
+                    loadDashboard();
+                }
+            }, 30000);
+        };
     </script>
 </body>
 </html>

@@ -30,14 +30,14 @@ Xử lý mọi trường hợp trùng UID do khác biệt chữ hoa, chữ thư�
 
 | Endpoint | Quyền | Chức năng |
 |---|---|---|
-| `POST /api/gate-events` | `X-Api-Key` | Xử lý lượt xe vào/ra chống trùng `event_id`; so khớp biển số bằng **Levenshtein** (`≥ 85%`) và dự phòng Cosine `pgvector` (`≥ FACE_THRESHOLD`) trong 2 truy vấn gộp CTE. |
-| `GET /api/edge/cache-sync` | `X-Api-Key` | Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector 512 chiều xuống trạm biên bằng `ETag` (`HTTP 304` tốn 0 byte khi không đổi; chỉ gửi delta `inside_uids` khi hồ sơ không đổi). |
-| `POST /api/edge/heartbeat` | `X-Api-Key` | Nhận trạng thái phần cứng, hàng đợi Offline, `MTTF`, `MTTR`, `Availability (%)`, `% exe time` và danh sách cảnh báo hậu kiểm từ trạm Pi. |
+| `POST /api/gate-events` | `X-Api-Key` | Xử lý lượt xe vào/ra chống trùng `event_id`; khóa tuần tự theo UID bằng `pg_advisory_xact_lock`, áp dụng bảng quyết định biển số 3 trạng thái ở chiều ra (chặn cứng biển VN khác xe `< 55%`), so khớp **Levenshtein** (`≥ 85%`) và dự phòng Cosine `pgvector` (`≥ FACE_THRESHOLD`). |
+| `GET /api/edge/cache-sync` | `X-Api-Key` | Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector 512 chiều xuống trạm biên trong giao dịch `REPEATABLE READ` bằng `ETag` (`HTTP 304` không cần đọc vector khi không đổi; chỉ gửi delta `inside_uids` khi hồ sơ giữ nguyên). |
+| `POST /api/edge/heartbeat` | `X-Api-Key` | Nhận trạng thái phần cứng (gồm cả `IDLE` nghỉ tiết kiệm DB), hàng đợi Offline, `MTTF`, `MTTR`, `Availability (%)`, `% exe time` và danh sách cảnh báo hậu kiểm đã xác thực schema chặt chẽ. |
 | `GET /api/ping-db` | `X-Api-Key` | Giữ ấm kết nối Neon PostgreSQL mỗi 60 s trong lúc trạm đang hoạt động. |
 | `GET /api/dashboard/stats` | `X-Admin-Key` | Thống kê tổng quan bãi xe, số thẻ bị khóa, nhật ký mới nhất và dữ liệu `edge_gates` từ bảng `edge_telemetry`. |
 | `PATCH /api/cards/{card_id}/status` | `X-Admin-Key` | Khóa khẩn cấp hoặc mở khóa lại thẻ RFID (`active`, `locked`, `lost`) mà không xóa lịch sử cư dân. |
 | `PATCH /api/vehicles/{vehicle_id}/inside-state` | `X-Admin-Key` | Điều chỉnh cờ `is_inside` để gỡ kẹt trạng thái xe đang trong bãi / bên ngoài. |
-| `POST /api/register-parking`, `PUT/DELETE /api/residents/{id}` | `X-Admin-Key` | Đăng ký mới, chỉnh sửa thông tin, cập nhật FaceID và hủy đăng ký cư dân. |
+| `POST /api/register-parking`, `PUT/DELETE /api/residents/{id}` | `X-Admin-Key` | Đăng ký mới, chỉnh sửa thông tin (kiểm tra biển số chuẩn hóa không trùng), cập nhật FaceID và hủy đăng ký cư dân (chặn `HTTP 409` nếu xe đang được ghi nhận ở trong bãi). |
 
 ## Tối ưu độ trễ khi deploy Vercel + Neon
 - **Đặt cùng region:** Vào Vercel → *Project Settings → Functions → Region*, chọn cùng khu vực với Neon (ví dụ **`sin1`** Singapore nếu Neon đặt ở **`aws-ap-southeast-1`**). Nếu để mặc định `iad1` (Mỹ), mỗi lượt truy vấn DB phải đi vòng qua Thái Bình Dương gây trễ thêm ~150–250 ms/round-trip.

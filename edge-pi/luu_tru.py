@@ -11,6 +11,35 @@ import os
 import threading
 import time
 
+KHOA_TRONG_BAI = threading.RLock()
+_phien_trong_bai = 0
+
+
+def tang_phien_trong_bai():
+    global _phien_trong_bai
+    with KHOA_TRONG_BAI:
+        _phien_trong_bai += 1
+        return _phien_trong_bai
+
+
+def lay_phien_trong_bai():
+    with KHOA_TRONG_BAI:
+        return _phien_trong_bai
+
+
+def _fsync_thu_muc_cha(duong_dan):
+    if os.name != "posix":
+        return
+    thu_muc = os.path.dirname(os.path.abspath(duong_dan)) or "."
+    try:
+        fd = os.open(thu_muc, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 
 def doc_json(f):
     da_cho = False
@@ -19,12 +48,15 @@ def doc_json(f):
             return {}
         try:
             with open(f, encoding="utf-8") as fp:
-                return json.load(fp)
+                d = json.load(fp)
+            if not isinstance(d, dict):
+                raise ValueError(f"gốc JSON là {type(d).__name__}, cần dict")
+            return d
         except PermissionError:               # chỉ gặp trên Windows (laptop): file đang được os.replace
             if lan == 19:
                 raise
             time.sleep(0.01)
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
             if not da_cho:                    # có thể đang bị sửa tay: đợi 1 nhịp rồi đọc lại
                 da_cho = True
                 time.sleep(0.05)
@@ -49,6 +81,7 @@ def ghi_json(f, d):
         for lan in range(20):
             try:
                 os.replace(tam, f)            # đổi tên là nguyên tử trên cùng ổ đĩa
+                _fsync_thu_muc_cha(f)
                 break
             except PermissionError:           # chỉ gặp trên Windows (laptop) khi file đang được mở để đọc
                 if lan == 19:

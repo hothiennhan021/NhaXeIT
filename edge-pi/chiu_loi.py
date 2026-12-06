@@ -23,7 +23,7 @@ from datetime import datetime
 
 import config as cf
 import nhat_ky_loi as nk
-from luu_tru import doc_json, ghi_json
+from luu_tru import KHOA_TRONG_BAI, doc_json, ghi_json, lay_phien_trong_bai, tang_phien_trong_bai
 
 CAMERA_MAT_KHUNG_GIAY = 2.0     # không có khung mới quá thời gian này = camera hỏng
 CAMERA_THU_LAI_GIAY = 2.0
@@ -51,7 +51,12 @@ class CameraTuPhucHoi:
     def ok(self):
         if self.hong or self.cam is None:
             return False
-        if time.time() - getattr(self.cam, "luc_khung", time.time()) > CAMERA_MAT_KHUNG_GIAY:
+        luc_mono = getattr(self.cam, "luc_khung_mono", 0.0)
+        if luc_mono > 0:
+            qua_han = (time.monotonic() - luc_mono) > CAMERA_MAT_KHUNG_GIAY
+        else:
+            qua_han = (time.time() - getattr(self.cam, "luc_khung", time.time())) > CAMERA_MAT_KHUNG_GIAY
+        if qua_han:
             self._danh_dau_hong("không có khung hình mới > %.0f s" % CAMERA_MAT_KHUNG_GIAY)
             return False
         return True
@@ -89,6 +94,10 @@ class CameraTuPhucHoi:
                     cu.dong()
                 except Exception:                       # noqa: BLE001
                     pass
+                # Chờ luồng grab của capture cũ thực sự nhả thiết bị V4L2 trước khi mở lại (tránh EBUSY khi V4L2 timeout chậm)
+                while self.chay_tiep and not getattr(cu, "_da_giai_phong", True):
+                    if self._dung.wait(0.2):
+                        break
             if self._dung.wait(CAMERA_THU_LAI_GIAY):
                 break
             try:
@@ -135,8 +144,9 @@ class GiamSat:
     """Gom trạng thái thiết bị → nhật ký lỗi. Hệ thống 2 camera là dư thừa không gian:
     hỏng 1 camera = MASKED_FAULT (camera còn lại làm thay), hỏng cả 2 = FAILURE."""
 
-    def __init__(self, cam_bien, cam_mat, hai_cam, dau_doc):
+    def __init__(self, cam_bien, cam_mat, hai_cam, dau_doc, barrier=None):
         self.cam_bien, self.cam_mat, self.hai_cam, self.dau_doc = cam_bien, cam_mat, hai_cam, dau_doc
+        self.barrier = barrier
         self._dung = threading.Event()
         threading.Thread(target=self._chay, daemon=True).start()
 
@@ -152,6 +162,7 @@ class GiamSat:
         self._dung.set()
 
     def kiem_tra(self):
+        nk.cap_nhat_nhip_song()
         b = self.cam_bien.ok
         if self.hai_cam:
             m = self.cam_mat.ok
@@ -180,7 +191,8 @@ class GiamSat:
     def trang_thai(self):
         return {"camera_bien": self.cam_bien.ok,
                 "camera_mat": self.cam_mat.ok if self.hai_cam else None,
-                "rfid": getattr(self.dau_doc, "ok", True)}
+                "rfid": getattr(self.dau_doc, "ok", True),
+                "barrier": getattr(self.barrier, "ok", True) if self.barrier is not None else True}
 
 
 # ============================================================ server + hàng đợi offline
@@ -324,8 +336,11 @@ class KetNoiServer:
         # Khớp với ft_log.db: nếu phiên trước chết lúc đang mất mạng thì giữ False để đóng MASKED_FAULT khi có mạng lại
         self.online = nk.trang_thai_mo("mang") is None
         self.luc_hoat_dong = time.time()
-        self._luc_ping_db = 0.0
-        self._luc_dong_bo = 0.0
+        self.luc_hoat_dong_mono = time.monotonic()
+        self._luc_ping_db_mono = 0.0
+        self._luc_dong_bo_mono = 0.0
+        self._dang_nghi_db = False
+        self._can_dong_bo_ngay = False
         self._cache_etag = None
         cu_cache = doc_json(getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json"))
         self._profile_hash = cu_cache.get("profile_hash") if isinstance(cu_cache, dict) else None
@@ -347,6 +362,10 @@ class KetNoiServer:
     def co_hoat_dong(self):
         """Gọi mỗi lượt quẹt: còn xe ra vào thì còn giữ ấm cơ sở dữ liệu."""
         self.luc_hoat_dong = time.time()
+        self.luc_hoat_dong_mono = time.monotonic()
+        if self._dang_nghi_db:
+            self._dang_nghi_db = False
+            self._can_dong_bo_ngay = True
 
     def danh_dau_mat_mang(self, ly_do):
         with self._khoa_tt:
@@ -369,7 +388,7 @@ class KetNoiServer:
                 # Vừa mất kết nối / lỗi DB → kiểm tra cả DB trước khi báo FIXED & gửi bù (tránh đốt lượt khi DB sập)
                 rp = self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
                 if rp.status_code == 200:
-                    self._luc_ping_db = time.time()
+                    self._luc_ping_db_mono = time.monotonic()
                 elif rp.status_code not in (401, 404):
                     ok, ly_do = False, f"ping-db HTTP {rp.status_code}"
         except Exception as e:                          # noqa: BLE001
@@ -389,15 +408,19 @@ class KetNoiServer:
                     nk.da_sua("mang", "có lại kết nối server")
                 self._giu_am_db()
                 da_xa = self.gui_bu()
-                self._dong_bo_va_nhip_tim(ep=bool(vua_co_lai or da_xa or self._luc_dong_bo == 0.0))
+                ep_dong_bo = bool(vua_co_lai or da_xa or self._luc_dong_bo_mono == 0.0 or self._can_dong_bo_ngay)
+                if ep_dong_bo:
+                    self._can_dong_bo_ngay = False
+                self._dong_bo_va_nhip_tim(ep=ep_dong_bo)
             else:
                 self.danh_dau_mat_mang(ly_do)
             self._dung.wait(PING_GIAY)
 
     def dong(self):
         self._dung.set()
-        with self._dang_gui:                            # chờ gửi bù đang dở (nếu có) ghi xong SQLite
-            pass
+        lay = self._dang_gui.acquire(timeout=3.5)       # chờ gửi bù đang dở tối đa 3,5 s để không treo lúc tắt trạm
+        if lay:
+            self._dang_gui.release()
         self.session.close()
 
     def _giu_am_db(self):
@@ -405,11 +428,11 @@ class KetNoiServer:
         đầu tiên sau lúc vắng xe không chậm thêm ~0,75 s. Chỉ khi trạm còn hoạt động (config.py)."""
         if self._ban_cong.is_set():
             return
-        bay_gio = time.time()
-        if (not cf.GIU_AM_DB_GIAY or bay_gio - self._luc_ping_db < cf.GIU_AM_DB_GIAY
-                or bay_gio - self.luc_hoat_dong > cf.GIU_AM_DB_TRONG_GIAY):
+        bay_gio = time.monotonic()
+        if (not cf.GIU_AM_DB_GIAY or (self._luc_ping_db_mono > 0 and bay_gio - self._luc_ping_db_mono < cf.GIU_AM_DB_GIAY)
+                or bay_gio - self.luc_hoat_dong_mono > cf.GIU_AM_DB_TRONG_GIAY):
             return
-        self._luc_ping_db = bay_gio
+        self._luc_ping_db_mono = bay_gio
         try:
             self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
         except Exception:                               # noqa: BLE001 – chỉ là giữ ấm, lỗi thì thôi
@@ -440,7 +463,10 @@ class KetNoiServer:
         """Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector khuôn mặt từ Neon về bộ đệm cục bộ bằng ETag."""
         if self._ban_cong.is_set():
             return False
-        hdr = {"If-None-Match": self._cache_etag} if self._cache_etag else {}
+        phien_trc = lay_phien_trong_bai()
+        co_tep_trong = os.path.exists("trong_bai_server.json")
+        # Nếu tệp trong_bai_server.json vừa bị xóa thủ công, bỏ qua If-None-Match để tải lại đầy đủ inside_uids từ server
+        hdr = {"If-None-Match": self._cache_etag} if (self._cache_etag and co_tep_trong) else {}
         prm = {"known_profile_hash": self._profile_hash} if self._profile_hash else {}
         try:
             r = self.session.get(self.url_cache_sync, headers=hdr, params=prm, timeout=PING_TIMEOUT)
@@ -449,7 +475,7 @@ class KetNoiServer:
                 return False
             if r.status_code != 200:
                 return False
-            self._cache_etag = r.headers.get("ETag") or self._cache_etag
+            etag_moi = r.headers.get("ETag")
             d = r.json()
             if not isinstance(d, dict):
                 return False
@@ -458,47 +484,64 @@ class KetNoiServer:
             return False
 
         da_cap_nhat = False
+        luu_ho_so_ok = True
         if d.get("profiles_modified") and isinstance(d.get("cards"), dict):
-            self._profile_hash = d.get("profile_hash") or self._profile_hash
-            ghi_json(tep_cache, {
-                "profile_hash": self._profile_hash,
-                "face_threshold": d.get("face_threshold", 35.0),
-                "cards": d["cards"],
-                "updated_at": time.time(),
-            })
-            da_cap_nhat = True
-            if callable(self.on_cache_sync):
-                try:
-                    self.on_cache_sync()
-                except Exception:                       # noqa: BLE001
-                    pass
-
-        # Khi hàng đợi offline đã rỗng và cổng đang rảnh, đồng bộ trạng thái xe trong bãi từ server về Pi
-        if isinstance(d.get("inside_uids"), list) and self.so_cho_gui() == 0 and not self._ban_cong.is_set():
             try:
-                cache_hien = doc_json(tep_cache)
-                cards_map = (cache_hien.get("cards") if isinstance(cache_hien, dict) else None) or {}
-                trong_moi = {
-                    str(u).strip().upper(): (cards_map.get(str(u).strip().upper()) or {}).get("plate_number")
-                    for u in d["inside_uids"] if u
-                }
-                if doc_json("trong_bai_server.json") != trong_moi:
-                    ghi_json("trong_bai_server.json", trong_moi)
+                hash_moi = d.get("profile_hash") or self._profile_hash
+                ghi_json(tep_cache, {
+                    "synced_from_server": True,
+                    "profile_hash": hash_moi,
+                    "face_threshold": d.get("face_threshold", 35.0),
+                    "cards": d["cards"],
+                    "updated_at": time.time(),
+                })
+                self._profile_hash = hash_moi
+                da_cap_nhat = True
+                if callable(self.on_cache_sync):
+                    self.on_cache_sync()
             except Exception:                           # noqa: BLE001
-                pass
+                luu_ho_so_ok = False
+
+        # Chỉ áp dụng snapshot inside_uids khi hàng đợi offline rỗng, cổng rảnh VÀ không có lượt quẹt mới xen vào lúc chờ mạng
+        dong_bo_trong_ok = True
+        if isinstance(d.get("inside_uids"), list):
+            if self.so_cho_gui() == 0 and not self._ban_cong.is_set():
+                try:
+                    with KHOA_TRONG_BAI:
+                        if (self.so_cho_gui() == 0 and not self._ban_cong.is_set()
+                                and lay_phien_trong_bai() == phien_trc):
+                            cache_hien = doc_json(tep_cache)
+                            cards_map = (cache_hien.get("cards") if isinstance(cache_hien, dict) else None) or {}
+                            trong_moi = {
+                                str(u).strip().upper(): (cards_map.get(str(u).strip().upper()) or {}).get("plate_number")
+                                for u in d["inside_uids"] if u
+                            }
+                            if not os.path.exists("trong_bai_server.json") or doc_json("trong_bai_server.json") != trong_moi:
+                                ghi_json("trong_bai_server.json", trong_moi)
+                        else:
+                            dong_bo_trong_ok = False
+                except Exception:                       # noqa: BLE001
+                    dong_bo_trong_ok = False
+            else:
+                dong_bo_trong_ok = False
+
+        # Chỉ chốt ETag khi cả hồ sơ lẫn danh sách xe trong bãi đều đã được áp dụng thành công
+        if luu_ho_so_ok and dong_bo_trong_ok and etag_moi:
+            self._cache_etag = etag_moi
         return da_cap_nhat
 
-    def gui_nhip_tim(self):
+    def gui_nhip_tim(self, che_do_ep=None):
         """Đẩy trạng thái thiết bị, hàng đợi, MTTF/MTTR/Availability và cảnh báo hậu kiểm lên Web Admin (Bước 6–7)."""
         if self._ban_cong.is_set():
-            return
+            return False
         try:
             tt_hw = self.lay_trang_thai_fn() if callable(self.lay_trang_thai_fn) else {}
             cam_b = tt_hw.get("camera_bien", True)
             cam_m = tt_hw.get("camera_mat", None)
             rfid_ok = tt_hw.get("rfid", True)
-            suy_giam = (cam_b is False) or (cam_m is False) or (rfid_ok is False)
-            che_do = "OFFLINE" if not self.online else ("DEGRADED" if suy_giam else "ONLINE")
+            barrier_ok = tt_hw.get("barrier", True)
+            suy_giam = (cam_b is False) or (cam_m is False) or (rfid_ok is False) or (barrier_ok is False)
+            che_do = che_do_ep or ("OFFLINE" if not self.online else ("DEGRADED" if suy_giam else "ONLINE"))
             tc = _tom_tat_tin_cay()
             payload = {
                 "gate_id": self.gate_id,
@@ -506,6 +549,7 @@ class KetNoiServer:
                 "camera_bien_ok": cam_b,
                 "camera_mat_ok": cam_m,
                 "rfid_ok": rfid_ok,
+                "barrier_ok": barrier_ok,
                 "queue_depth": self.so_cho_gui(),
                 "masked_faults": tc["masked_faults"],
                 "failures": tc["failures"],
@@ -516,26 +560,35 @@ class KetNoiServer:
                 "stage_ms": tc["stage_ms"],
                 "audit_alerts": self._canh_bao_hau_kiem(),
             }
-            self.session.post(self.url_heartbeat, json=payload, timeout=PING_TIMEOUT)
+            r = self.session.post(self.url_heartbeat, json=payload, timeout=PING_TIMEOUT)
+            return 200 <= r.status_code < 300
         except Exception:                               # noqa: BLE001
-            pass
+            return False
 
     def _dong_bo_va_nhip_tim(self, ep=False):
         if self._ban_cong.is_set():
             return
         chu_ky = getattr(cf, "DONG_BO_CACHE_GIAY", 60)
-        bay_gio = time.time()
+        bay_gio = time.monotonic()
         if not ep:
-            if not chu_ky or bay_gio - self._luc_dong_bo < chu_ky:
+            if not chu_ky or (self._luc_dong_bo_mono > 0 and bay_gio - self._luc_dong_bo_mono < chu_ky):
                 return
-            if bay_gio - self.luc_hoat_dong > cf.GIU_AM_DB_TRONG_GIAY:
+            if bay_gio - self.luc_hoat_dong_mono > cf.GIU_AM_DB_TRONG_GIAY:
+                if not self._dang_nghi_db:
+                    self.dong_bo_cache()
+                    if self.gui_nhip_tim(che_do_ep="IDLE"):
+                        self._dang_nghi_db = True
+                    else:
+                        self._luc_dong_bo_mono = bay_gio
                 return
-        self._luc_dong_bo = bay_gio
+        self._dang_nghi_db = False
+        self._luc_dong_bo_mono = bay_gio
         self.dong_bo_cache()
         self.gui_nhip_tim()
 
     # ---------------------------------------------------- hàng đợi
     def xep_hang(self, payload, ket_qua_cuc_bo):
+        tang_phien_trong_bai()
         with _db_hang_doi() as c:
             c.execute("INSERT OR IGNORE INTO hang_doi (event_id, ts, payload, ket_qua_cuc_bo) VALUES (?,?,?,?)",
                       (payload["event_id"], time.time(), json.dumps(payload), ket_qua_cuc_bo))
@@ -558,16 +611,27 @@ class KetNoiServer:
             if self._ban_cong.is_set():
                 return 0
             with _db_hang_doi() as c:
-                cho = c.execute("SELECT event_id, payload, ket_qua_cuc_bo FROM hang_doi "
+                cho = c.execute("SELECT event_id, ts, payload, ket_qua_cuc_bo FROM hang_doi "
                                 "WHERE da_gui=0 ORDER BY ts").fetchall()
             if not cho:
                 return 0
             gui = lech = bo = 0
-            for eid, pl, kq_cb in cho:
+            for eid, ts_hang, pl, kq_cb in cho:
                 if self._dung.is_set() or self._ban_cong.is_set():
                     break
                 try:
-                    data = self.post(self.session, json.loads(pl), so_lan=1)
+                    pl_dict = json.loads(pl)
+                    if isinstance(pl_dict, dict):
+                        pl_dict["offline_replay"] = True
+                        pl_dict["local_result"] = kq_cb
+                        if pl_dict.get("occurred_at") is None and ts_hang:
+                            pl_dict["occurred_at"] = round(float(ts_hang), 3)
+                    data = self.post(
+                        self.session,
+                        pl_dict,
+                        so_lan=1,
+                        timeout=(cf.SERVER_CONNECT_TIMEOUT_GIAY, cf.SERVER_TIMEOUT_GIAY),
+                    )
                 except PermissionError:
                     break
                 except requests.exceptions.HTTPError as e:
@@ -581,6 +645,8 @@ class KetNoiServer:
                             bo_qua = True
                         else:
                             bo_qua = False
+                    if bo_qua:
+                        tang_phien_trong_bai()
                     if not bo_qua:
                         if ma >= 500:
                             self.danh_dau_mat_mang(f"gửi bù HTTP {ma}")
@@ -594,6 +660,7 @@ class KetNoiServer:
                 kq_sv = data.get("result", "?")
                 with _db_hang_doi() as c:
                     c.execute("UPDATE hang_doi SET da_gui=1, ket_qua_server=? WHERE event_id=?", (kq_sv, eid))
+                tang_phien_trong_bai()
                 gui += 1
                 if kq_sv != kq_cb:
                     lech += 1

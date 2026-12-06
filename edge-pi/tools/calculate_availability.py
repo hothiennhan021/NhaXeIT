@@ -86,9 +86,13 @@ bat_dau, ket_thuc = cua_so[0][0], max(e for _, e in cua_so)
 T = sum(e - b for b, e in cua_so)
 
 # ------------------------------------------------------------------ dựng khoảng lỗi từng thành phần
+# Đọc lịch sử sự kiện lỗi đến hết cửa sổ phiên đang xét để không bỏ sót lỗi phát sinh từ cuối phiên trước kéo sang phiên sau;
+# sau đó cắt chính xác từng khoảng (b, e) theo tập cửa sổ cua_so.
 with closing(sqlite3.connect(nk.FILE_DB)) as db:
-    su_kien = db.execute("SELECT ts, thanh_phan, loai, mo_ta FROM su_kien WHERE loai != 'INFO' AND ts <= ? "
-                         "ORDER BY ts, id", (ket_thuc,)).fetchall()
+    su_kien = db.execute(
+        "SELECT ts, thanh_phan, loai, mo_ta FROM su_kien WHERE loai != 'INFO' AND ts <= ? ORDER BY ts, id",
+        (ket_thuc,),
+    ).fetchall()
 khoang = []                                   # (bat_dau, ket_thuc, thanh_phan, loai, mo_ta, con_mo)
 dang_mo = {}                                  # thanh_phan -> (ts, loai, mo_ta)
 for ts, tp, loai, mt in su_kien:
@@ -124,6 +128,18 @@ MTBF = MTTF + MTTR
 
 def so_9(av):
     return math.inf if av >= 1 else -math.log10(1 - av)
+
+
+def wilson_ci_95(so_dat, tong):
+    """Khoảng tin cậy 95% Wilson cho tỷ lệ nhị thức (chính xác cả khi mẫu n nhỏ ~20–100 và p gần 100%)."""
+    if tong <= 0:
+        return 0.0, 1.0
+    z = 1.959964
+    p_hat = so_dat / tong
+    mau = 1.0 + (z * z) / tong
+    tam = (p_hat + (z * z) / (2.0 * tong)) / mau
+    ban_kinh = (z * math.sqrt((p_hat * (1.0 - p_hat) + (z * z) / (4.0 * tong)) / tong)) / mau
+    return max(0.0, tam - ban_kinh), min(1.0, tam + ban_kinh)
 
 
 # ------------------------------------------------------------------ theo lượt (do_tre.csv)
@@ -218,9 +234,11 @@ p("")
 p("## 4. Availability theo lượt xe (do_tre.csv)")
 p("")
 if luot:
-    av_l = (len(luot) - len(khong_pv)) / len(luot)
-    p(f"- Tổng lượt: {len(luot)} | phục vụ được: {len(luot) - len(khong_pv)} | KHÔNG phục vụ được: {len(khong_pv)}")
-    p(f"- **Service Availability = {av_l * 100:.2f} %**")
+    so_pv = len(luot) - len(khong_pv)
+    av_l = so_pv / len(luot)
+    ci_thap, ci_cao = wilson_ci_95(so_pv, len(luot))
+    p(f"- Tổng lượt: {len(luot)} | phục vụ được: {so_pv} | KHÔNG phục vụ được: {len(khong_pv)}")
+    p(f"- **Service Availability = {av_l * 100:.2f} %** (KTC 95% Wilson: `[{ci_thap * 100:.2f} % ; {ci_cao * 100:.2f} %]`)")
     p("")
     p("| auth_method | Số lượt | Tỷ lệ | Trễ TB (ms) | Trễ max (ms) |")
     p("|---|---|---|---|---|")

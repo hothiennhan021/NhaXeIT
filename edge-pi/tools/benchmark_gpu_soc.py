@@ -75,7 +75,16 @@ def _do_mot_cau_hinh(model, device, imgsz, batch, n_lap, half=False):
 
 
 def lenh_benchmark(a):
+    if a.threads and a.threads > 0:
+        os.environ["OMP_NUM_THREADS"] = str(a.threads)
+        os.environ["OPENBLAS_NUM_THREADS"] = str(a.threads)
     from ultralytics import YOLO
+    if a.threads and a.threads > 0:
+        try:
+            import torch
+            torch.set_num_threads(a.threads)
+        except Exception:
+            pass
     model = YOLO(a.model, task="detect")
     is_ncnn = str(a.model).rstrip("/\\").endswith("_ncnn_model")
     batches = [int(x) for x in a.batches.split(",") if x.strip()]
@@ -139,6 +148,7 @@ def main():
     p_bm.add_argument("--batches", default="1,8,16,32", help="Danh sách batch size, cách nhau dấu phẩy")
     p_bm.add_argument("--imgszs", default="320,416,640", help="Danh sách kích thước ảnh đầu vào")
     p_bm.add_argument("--n", type=int, default=20, help="Số lần lặp đo mỗi cấu hình")
+    p_bm.add_argument("--threads", type=int, default=0, help="Giới hạn số luồng CPU (0 = mặc định hệ thống, 2 = khớp cấu hình trạm)")
     p_bm.add_argument("--ra", default="", help="Đường dẫn tệp Markdown xuất bảng kết quả")
     p_bm.set_defaults(ham=lenh_benchmark)
 

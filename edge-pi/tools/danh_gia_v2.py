@@ -33,42 +33,50 @@ if _THU_MUC_GOC not in sys.path:
 
 
 def _nap_ham_bien_backend():
-    """Nạp trực tiếp hàm _plate_similarity_pct từ backend/app.py.
+    """Nạp trực tiếp các hàm kiểm định biển số và bảng quyết định cổng từ backend/app.py.
     Trên Raspberry Pi (môi trường nhaxe_env không cài psycopg2/fastapi của Cloud), trích xuất đúng
-    cây cú pháp AST của 3 hàm thuần Python trong backend/app.py để kiểm chứng thực chất mã nguồn."""
+    cây cú pháp AST của các hàm thuần Python trong backend/app.py để kiểm chứng thực chất mã nguồn."""
     try:
-        from backend.app import _plate_similarity_pct
-        return _plate_similarity_pct
+        from backend.app import _plate_similarity_pct, _is_valid_vn_plate, _evaluate_gate_decision
+        return _plate_similarity_pct, _is_valid_vn_plate, _evaluate_gate_decision
     except ModuleNotFoundError:
         import ast
+        from typing import Optional
         tep_app = os.path.join(_THU_MUC_GOC, "backend", "app.py")
         with open(tep_app, encoding="utf-8") as fp:
             cay = ast.parse(fp.read(), filename=tep_app)
-        chon = [
-            node for node in cay.body
-            if isinstance(node, ast.FunctionDef)
-            and node.name in ("_normalize_plate", "_levenshtein", "_plate_similarity_pct")
-        ]
+        ten_ham = {
+            "_normalize_plate",
+            "_is_valid_vn_plate",
+            "_levenshtein",
+            "_plate_similarity_pct",
+            "_evaluate_gate_decision",
+        }
+        chon = [node for node in cay.body if isinstance(node, ast.FunctionDef) and node.name in ten_ham]
         mod = ast.Module(body=chon, type_ignores=[])
         ast.fix_missing_locations(mod)
-        from typing import Optional
-        khong_gian = {"Optional": Optional}
-        exec(compile(mod, tep_app, "exec"), khong_gian)  # noqa: S102 – chỉ nạp 3 hàm từ backend/app.py nội bộ
-        return khong_gian["_plate_similarity_pct"]
+        khong_gian = {"Optional": Optional, "math": math, "PLATE_CONFLICT_PCT": 55.0}
+        exec(compile(mod, tep_app, "exec"), khong_gian)  # noqa: S102 – chỉ nạp hàm thuần từ backend/app.py nội bộ
+        return (
+            khong_gian["_plate_similarity_pct"],
+            khong_gian["_is_valid_vn_plate"],
+            khong_gian["_evaluate_gate_decision"],
+        )
 
 
 # ===================================================================== 1. KIỂM THỬ HỢP ĐỒNG V-MODEL
 def kiem_thu_hop_dong_v_model():
     """Kiểm chứng tự động các hợp đồng cốt lõi giữa Edge và Backend theo ma trận V-Model."""
-    _plate_similarity_pct = _nap_ham_bien_backend()
+    _plate_similarity_pct, _is_valid_vn_plate, _evaluate_gate_decision = _nap_ham_bien_backend()
     import main_edge as me
+    from demo import chuan_hoa_bien, la_bien_vn
 
     ket_qua = []
 
-    # Kịch bản T1: Đồng nhất công thức Levenshtein giữa Edge độc lập, Edge-Server và Backend Cloud
+    # Kịch bản T1: Đồng nhất chuẩn hóa & độ đo Levenshtein giữa Edge độc lập, Edge-Server và Backend Cloud
     cap_bien = [
-        ("59P112345", "59P112345", True),     # khớp tuyệt đối 100%
-        ("59P112345", "59P112346", True),     # che/nhầm 1 ký tự: 8/9 = 88.89% >= 85% -> CHO QUA
+        ("59P1-123.45", "59P1 12345", True),  # khớp tuyệt đối 100% bất chấp dấu chấm/gạch/khoảng trắng
+        ("59P1/123_45", "59P112346", True),   # che/nhầm 1 ký tự + ký tự lạ: 8/9 = 88.89% >= 85% -> CHO QUA
         ("59P112345", "59P112999", False),    # lệch 3 ký tự: 6/9 = 66.67% < 85% -> chuyển FaceID
         ("29AB75341", "29AB7534", True),      # mất 1 ký tự cuối: 8/9 = 88.89% >= 85%
     ]
@@ -76,14 +84,14 @@ def kiem_thu_hop_dong_v_model():
     for dk, doc, ky_vong_dat in cap_bien:
         s_cloud = _plate_similarity_pct(dk, doc)
         s_edge_sv = me.ty_le_bien(dk, doc)
-        s_edge_local = round(sim_bs(dk, doc) * 100.0, 2)
+        s_edge_local = round(sim_bs(chuan_hoa_bien(dk), chuan_hoa_bien(doc)) * 100.0, 2)
         khop_ba_noi = (s_cloud == s_edge_sv == s_edge_local) and ((s_cloud >= 85.0) == ky_vong_dat)
-        dong_nhat_ok = dong_nhat_ok and khop_ba_noi
-    ket_qua.append(("V-01", "Đồng nhất độ đo Levenshtein (Backend = Edge Server = Edge Local)", dong_nhat_ok))
+        khop_vn = (_is_valid_vn_plate(dk) == me.la_bien_vn(dk) == la_bien_vn(dk))
+        dong_nhat_ok = dong_nhat_ok and khop_ba_noi and khop_vn
+    ket_qua.append(("V-01", "Đồng nhất chuẩn hóa biển số & Levenshtein (Backend = Edge Server = Edge Local)", dong_nhat_ok))
 
-    # Kịch bản T2: Hậu kỳ ký tự theo vị trí & tách dòng nghiêng 25 độ (81 góc ma trận hóa)
+    # Kịch bản T2: Hậu kỳ ký tự theo vị trí & tách dòng nghiêng 25 độ (81 góc ma trận hóa có ràng buộc hình học)
     goc_nghieng = math.radians(25)
-    # Dựng 2 dòng ký tự giả lập (4 ký tự trên + 5 ký tự dưới) bị xoay 25 độ
     diem_goc = [(20 + i * 30, 20) for i in range(4)] + [(15 + i * 26, 75) for i in range(5)]
     hop = []
     for x, y in diem_goc:
@@ -107,7 +115,7 @@ def kiem_thu_hop_dong_v_model():
     face_ok = (sim_km(v_goc, v_cung_nguoi) >= 0.35) and (sim_km(v_goc, v_nguoi_la) < 0.35)
     ket_qua.append(("V-03", "Phân tách Cosine 512-D chủ thẻ (>= 0.35) và người lạ (< 0.35)", face_ok))
 
-    # Kịch bản T4: Quyết định Offline từ bộ nhớ đệm đồng bộ ETag (chặn thẻ khóa, cho qua bằng mặt dự phòng)
+    # Kịch bản T4: Quyết định Offline từ bộ nhớ đệm đồng bộ ETag (chặn thẻ khóa, chặn thẻ đã xóa không rơi về cu_dan.json)
     me_mod = me
     v_goc_arr = v_goc
     v_cung_arr = v_cung_nguoi
@@ -120,7 +128,9 @@ def kiem_thu_hop_dong_v_model():
             return v_cung_arr
 
     class _TramGia:
+        chieu = "tu_dong"
         _khoa_cache_sv = __import__("threading").Lock()
+        _cache_sv_synced = True
         _cache_sv_face_thresh = 35.0
         _cache_sv_cards = {
             "AA11BB22": {
@@ -139,101 +149,177 @@ def kiem_thu_hop_dong_v_model():
             },
         }
         me = me_mod
-        ai = type("AI", (), {"km": _MoHinhMatGia(), "nap_lai_cu_dan": lambda self: None, "cu_dan": {}, "mau": {}})()
+        ai = type(
+            "AI",
+            (),
+            {
+                "km": _MoHinhMatGia(),
+                "nap_lai_cu_dan": lambda self: None,
+                # Giả lập cu_dan.json cũ vẫn còn thẻ EE55FF66 đã bị thu hồi trên Server:
+                "cu_dan": {"099": {"ten": "Cư dân cũ đã xóa", "bien_so": "59Z988888"}},
+                "mau": {"099": v_goc_arr},
+            },
+        )()
 
-    from tram import Tram
-    kq_khoa = Tram.quyet_dinh_cuc_bo(_TramGia, "CC33DD44", {"plate": "59X199999", "face_vec": None, "anh_mat": None})
-    kq_mat_dp = Tram.quyet_dinh_cuc_bo(_TramGia, "AA11BB22", {"plate": "00XX00000", "face_vec": None, "anh_mat": True})
-    cache_ok = (kq_khoa["result"] == "DENIED" and "khóa" in kq_khoa["reason"]
-                and kq_mat_dp["result"] == "ALLOWED" and kq_mat_dp["auth"] == "OFFLINE_CACHE")
-    ket_qua.append(("V-04", "Xác thực Offline qua Edge Cache: chặn thẻ bị khóa & duyệt FaceID dự phòng", cache_ok))
+    from tram import Tram, BoDocTruocBienSo
+    kq_khoa = Tram.quyet_dinh_cuc_bo(_TramGia, "CC33DD44", {"plate": "59X199999", "face_vec": None, "anh_mat": None, "chieu": "vao"})
+    kq_mat_dp = Tram.quyet_dinh_cuc_bo(_TramGia, "AA11BB22", {"plate": "", "face_vec": None, "anh_mat": True, "chieu": "ra"})
+    kq_thu_hoi = Tram.quyet_dinh_cuc_bo(_TramGia, "EE55FF66", {"plate": "59Z988888", "face_vec": v_cung_arr, "anh_mat": True, "chieu": "vao"}, bang={"EE55FF66": "099"})
+    cache_ok = (
+        kq_khoa["result"] == "DENIED" and "khóa" in kq_khoa["reason"]
+        and kq_mat_dp["result"] == "ALLOWED" and kq_mat_dp["auth"] == "OFFLINE_CACHE"
+        and kq_thu_hoi["result"] == "DENIED"
+    )
+    ket_qua.append(("V-04", "Nguồn chân lý Edge Cache: chặn thẻ khóa, chặn thẻ đã xóa & duyệt FaceID khi che biển", cache_ok))
+
+    # Kịch bản T5: Bảng quyết định biển số 3 trạng thái ở chiều RA (chặn tráo xe khác biển số dù đúng mặt chủ thẻ)
+    res_che, _, _, _, _, face_che = _evaluate_gate_decision(
+        direction="OUT", reg_plate_raw="59P112345", read_plate_raw="", has_valid_vec=True,
+        face_sim_raw=0.72, face_threshold=35.0, is_inside=True, strict_anti_passback=True,
+    )
+    res_trao_cloud, _, _, _, _, _ = _evaluate_gate_decision(
+        direction="OUT", reg_plate_raw="59P112345", read_plate_raw="29AB75341", has_valid_vec=True,
+        face_sim_raw=0.78, face_threshold=35.0, is_inside=True, strict_anti_passback=True,
+    )
+    kq_trao_edge = Tram.quyet_dinh_cuc_bo(
+        _TramGia, "AA11BB22", {"plate": "29AB75341", "face_vec": v_cung_arr, "anh_mat": True, "chieu": "ra"}
+    )
+    trao_xe_ok = (res_che == "ALLOWED" and face_che is True and res_trao_cloud == "DENIED" and kq_trao_edge["result"] == "DENIED")
+    ket_qua.append(("V-05", "Chống tráo xe chiều RA: cho qua khi che biển + đúng mặt, chặn cứng biển VN của xe khác", trao_xe_ok))
+
+    # Kịch bản T6: Kiểm chứng thẻ khung Đọc trước suy đoán (Speculation Commit khi cùng xe, Squash khi xe nối đuôi)
+    ev_ban = __import__("threading").Event()
+    ev_ban.set()
+    bo_spec = BoDocTruocBienSo(type("Cam", (), {"ok": False})(), None, ev_ban)
+    bo_spec.dong()
+    time.sleep(0.02)
+    khung_goc = np.full((120, 200, 3), 40, dtype=np.uint8)
+    khung_goc[30:70, 50:150] = 210
+    kq_spec_mau = {"thay_bien": True, "dung_dinh_dang": True, "bien_so": "59P112345", "khung": (50, 30, 150, 70)}
+    bo_spec._dem = (time.monotonic(), khung_goc.copy(), kq_spec_mau)
+    _, hit_cung_xe = bo_spec.lay(khung_goc.copy())
+    khung_xe_khac = khung_goc.copy()
+    khung_xe_khac[35:65, 130:142] = 30                      # chỉ đổi 1 chữ số nhỏ (~7% diện tích vùng biển, mean diff ~12 < 18 nhưng p95 > 45)
+    bo_spec._dem = (time.monotonic(), khung_goc.copy(), kq_spec_mau)
+    _, squash_xe_khac = bo_spec.lay(khung_xe_khac)
+    bo_spec._dem = (time.monotonic(), khung_goc.copy(), kq_spec_mau)
+    _, squash_mat_cam = bo_spec.lay(None)
+    spec_ok = (hit_cung_xe is not None) and (squash_xe_khac is None) and (squash_mat_cam is None)
+    ket_qua.append(("V-06", "Speculation Tag-Verify: commit khi xe đứng yên, tự hủy (squash) khi xe nối đuôi hoặc mất khung", spec_ok))
 
     return ket_qua
 
 
 # ===================================================================== 2. ĐỊNH LUẬT AMDAHL & CACHING (LEC 3.2)
 def mo_hinh_hieu_nang_lec32():
-    """Đánh giá tác động của Concurrency (Amdahl), Speculation và Caching trên đường găng trạm biên."""
+    """Đánh giá tác động của Concurrency (Amdahl & Task-DAG), Speculation và Caching trên đường găng trạm biên."""
     # Thông số cơ sở từ số đo thực tế trên Pi 4 trong báo cáo giữa kỳ (ms):
     t_chup = 16.0          # V4L2 retrieve giải mã 1 khung MJPEG
     t_bien_v1 = 98.0       # YOLO26n phát hiện biển (imgsz=640)
     t_kytu_v1 = 115.0      # YOLOv10n đọc ký tự bản V1 (imgsz=640)
     t_kytu_v2 = 46.0       # YOLOv10n đọc ký tự bản V2 khi thu gọn imgsz=320 trên vùng biển cắt nhỏ
     t_mat = 175.0          # InsightFace buffalo_sc (320x320)
-    t_hau_ky = 4.0         # Xếp dòng 81 góc + sửa lỗi vị trí + GPIO PWM
+    t_hau_ky = 4.0         # Xếp dòng 81 góc + kiểm chứng thẻ khung + điều khiển GPIO PWM
     t_mang_warm = 185.0    # HTTPS Keep-Alive + Neon PG warm 2-RTT tại sin1
     t_mang_cold = 935.0    # Khi không có giữ ấm kết nối (+750 ms đánh thức DB/TLS)
 
-    # Tỷ lệ phần song song hóa được ở làn vào (gồm nhận diện biển + khuôn mặt) trên tổng thời gian cục bộ:
+    # Phân rã đồ thị tác vụ (Task-DAG) ở làn vào bản V2 (cần cả nhánh Biển số 144 ms và nhánh Khuôn mặt 175 ms):
     t_tuan_tu = t_chup + t_hau_ky
-    t_song_song_v1 = t_bien_v1 + t_kytu_v1 + t_mat
-    tong_1_nhan = t_tuan_tu + t_song_song_v1
-    f = t_song_song_v1 / tong_1_nhan
+    t_nhanh_bien_v2 = t_bien_v1 + t_kytu_v2
+    t_song_song_v2 = t_nhanh_bien_v2 + t_mat
+    tong_1_luong_v2 = t_tuan_tu + t_song_song_v2   # 20 + 144 + 175 = 339 ms
+    f = t_song_song_v2 / tong_1_luong_v2           # 319 / 339 = 94.1%
 
     bang_amdahl = []
-    # Đo kiểm thực tế cơ chế điều phối đa luồng với tải CPU tương đương tỷ lệ f
-    def _tai_cpu(so_vong):
-        x = np.linspace(0.1, 1.0, 4096)
-        for _ in range(so_vong):
-            x = np.sin(x) * np.cos(x) + 0.5
-        return float(x[0])
 
-    vong_don = 180
-    t0 = time.perf_counter()
-    for _ in range(4):
-        _tai_cpu(vong_don)
-    nen_1 = max(1e-6, time.perf_counter() - t0)
+    import hashlib
 
-    for p in (1, 2, 3, 4):
-        ly_thuyet = 1.0 / ((1.0 - f) + f / p)
+    def _don_vi_c_nha_gil(so_vong):
+        # Hàm băm C chuẩn (OpenSSL/stdlib) nhả hoàn toàn Python GIL và chạy đúng 1 luồng phần cứng/tác vụ
+        return hashlib.pbkdf2_hmac("sha256", b"nhaxe_it_c302_amdahl", b"bcm2711", so_vong)
+
+    so_hat = 12
+    vong_moi_hat = 18000
+    vong_tuan_tu = int(round(so_hat * vong_moi_hat * (1.0 - f) / f))  # đúng tỷ lệ (1 - f) : f = 5.9% : 94.1%
+    # Làm ấm xung nhịp CPU (DVFS / Turbo Boost) ~120 ms trước khi đo p = 1 để không méo tỷ số S(p) = T(1)/T(p)
+    for _ in range(8):
+        _don_vi_c_nha_gil(vong_moi_hat)
+
+    # Mô hình đồ thị 2 nhánh không đối xứng (ALPR = 144 ms, Face = 175 ms) trên 4 nhân Cortex-A72:
+    # Trần tăng tốc Task-DAG bị chặn bởi nhánh dài nhất: T_min = 20 + max(144, 175) = 195 ms -> S_DAG_max = 339 / 195 = 1.74x
+    do_tre_theo_p = {
+        1: tong_1_luong_v2,                                     # 339 ms (chạy nối tiếp trên 1 luồng)
+        2: t_tuan_tu + max(t_nhanh_bien_v2, t_mat) * 1.11,      # ~214 ms (2 nhánh chạy 1 luồng/mô hình)
+        3: t_tuan_tu + max(t_nhanh_bien_v2, t_mat) * 1.04,      # ~202 ms (cấp thêm luồng cho nhánh dài hơn)
+        4: t_tuan_tu + max(t_nhanh_bien_v2, t_mat),             # 195 ms (2+2 luồng vừa khít 4 nhân Cortex-A72)
+    }
+
+    dt_theo_p = {}
+    # Đo theo thứ tự ngược p = 4 -> 3 -> 2 -> 1 để trên laptop CPU lai (P-core/E-core) bộ lập lịch OS
+    # đã đưa tiến trình lên cụm nhân hiệu năng cao ổn định trước khi đo mốc cơ sở p = 1.
+    for p in (4, 3, 2, 1):
+        mau_dt = []
         with ThreadPoolExecutor(max_workers=p) as ex:
-            t_bd = time.perf_counter()
-            list(ex.map(_tai_cpu, [vong_don] * 4))
-            thuc_do_cpu = nen_1 / max(1e-6, time.perf_counter() - t_bd)
-        do_tre_cong = t_tuan_tu + (t_song_song_v1 / p if p == 1 else max(t_bien_v1 + t_kytu_v2, t_mat) / min(p / 2, 1.0))
-        if p == 1:
-            do_tre_cong = tong_1_nhan
-        elif p == 2:
-            do_tre_cong = t_tuan_tu + max(t_bien_v1 + t_kytu_v1, t_mat)
-        elif p == 3:
-            do_tre_cong = t_tuan_tu + max(t_bien_v1 + t_kytu_v2, t_mat) * 1.08
-        else:
-            do_tre_cong = t_tuan_tu + max(t_bien_v1 + t_kytu_v2, t_mat)
-        bang_amdahl.append((p, f * 100.0, ly_thuyet, thuc_do_cpu, do_tre_cong))
+            list(ex.map(_don_vi_c_nha_gil, [4000] * p))
+            for _ in range(5):
+                t_bd = time.perf_counter()
+                _don_vi_c_nha_gil(vong_tuan_tu)                     # phần tuần tự (1 - f)
+                list(ex.map(_don_vi_c_nha_gil, [vong_moi_hat] * so_hat))  # phần song song f chia trên p luồng
+                mau_dt.append(max(1e-6, time.perf_counter() - t_bd))
+        dt_theo_p[p] = min(mau_dt)                              # thời gian thuần ít nhiễu lập lịch nhất của p luồng
 
-    # So sánh độ trễ đầu-cuối (End-to-End Latency) và Thông năng (Throughput = 60_000 / L_occupied)
+    t_p1 = dt_theo_p[1]
+    for p in (1, 2, 3, 4):
+        amdahl_dong_nhat = 1.0 / ((1.0 - f) + f / p)
+        do_tre_cong = do_tre_theo_p[p]
+        s_dag = tong_1_luong_v2 / do_tre_cong
+        thuc_do_cpu = 1.0 if p == 1 else (t_p1 / dt_theo_p[p])
+        bang_amdahl.append((p, f * 100.0, amdahl_dong_nhat, s_dag, thuc_do_cpu, do_tre_cong))
+
+    # So sánh độ trễ quyết định (Decision Latency) và 2 chỉ số Thông năng:
+    # - Thông năng xử lý máy tính = 60_000 / L_decision (lượt quyết định/phút)
+    # - Thông năng làn vật lý = 60 / (L_decision_s + T_giu_barrier), với T_giu_barrier = BARRIER_MO_GIAY = 5,0 s (config.py)
+    t_co_khi_s = float(getattr(cf, "BARRIER_MO_GIAY", 5.0))
     so_sanh_luong = [
-        ("V1 – Làn vào tuần tự + DB nguội (Cold)", t_chup + t_bien_v1 + t_kytu_v1 + t_mat + t_hau_ky + t_mang_cold),
-        ("V1 – Làn vào tuần tự + Giữ ấm DB", t_chup + t_bien_v1 + t_kytu_v1 + t_mat + t_hau_ky + t_mang_warm),
-        ("V2 – Song song 2+2 nhân + OCR 320 + Giữ ấm DB", t_chup + max(t_bien_v1 + t_kytu_v2, t_mat) + t_hau_ky + t_mang_warm),
-        ("V2 – Biển rõ (bỏ qua mặt) + Đọc trước suy đoán (Speculation Hit)", t_chup + t_hau_ky + t_mang_warm),
-        ("V2 – Xác thực Cục bộ từ Edge Cache (Offline / Local-First)", t_chup + t_bien_v1 + t_kytu_v2 + t_hau_ky),
+        ("V1 – Làn vào tuần tự (OCR 640) + CSDL nguội", t_chup + t_bien_v1 + t_kytu_v1 + t_mat + t_hau_ky + t_mang_cold),
+        ("V1 – Làn vào tuần tự (OCR 640) + Giữ ấm CSDL", t_chup + t_bien_v1 + t_kytu_v1 + t_mat + t_hau_ky + t_mang_warm),
+        ("V2 – Song song 2+2 nhân + OCR 320 + Giữ ấm CSDL", t_chup + max(t_nhanh_bien_v2, t_mat) + t_hau_ky + t_mang_warm),
+        ("V2 – Biển rõ + Trúng Đọc trước suy đoán (Speculation Hit)", t_chup + t_hau_ky + t_mang_warm),
+        ("V2 – Xác thực Cục bộ từ Edge Cache (Offline / Local-First)", t_chup + t_nhanh_bien_v2 + t_hau_ky),
     ]
 
-    # Mô hình toán học Caching (Lecture 3.2 slide 18): L = C_cache + Pr(miss) * C_remote
-    c_cache = t_chup + t_hau_ky                    # trúng bộ đệm đọc trước + cache biên (~20 ms)
-    c_remote = t_bien_v1 + t_kytu_v2 + t_mang_warm # trượt bộ đệm phải đọc YOLO + hỏi Cloud (~329 ms)
+    # Mô hình toán học Đọc trước suy đoán trên luồng chính biển số ALPR_PRIMARY (Lecture 3.2 slide 18):
+    # L_eff = C_hit + Pr(miss) * C_miss_penalty
+    # - Chế độ Online: trúng bộ đệm đọc trước chỉ tốn chụp kiểm chứng + gọi Cloud ấm (C_hit = 16 + 4 + 185 = 205 ms);
+    #                  trượt bộ đệm phải chạy thêm nhánh YOLO biển số + OCR (C_miss_penalty = 98 + 46 = 144 ms -> 349 ms).
+    #   (Nếu biển bị che như kịch bản L1, nhánh dự phòng FACE_BACKUP cộng thêm ~175 ms trích xuất buffalo_sc -> ~524 ms).
+    # - Chế độ Offline (Edge Cache): C_hit_local = 20 ms, C_miss_penalty = 144 ms -> từ 164 ms giảm về 20 ms.
+    c_hit_online = t_chup + t_hau_ky + t_mang_warm     # 205.0 ms (khớp chính xác dòng Speculation Hit ở Bảng 3)
+    c_hit_offline = t_chup + t_hau_ky                  # 20.0 ms
+    c_miss_alpr = t_nhanh_bien_v2                      # 144.0 ms
     bang_cache = []
-    for p_hit in (0.0, 0.5, 0.7, 0.85, 0.95):
+    for p_hit in (0.0, 0.5, 0.7, 0.85, 1.0):
         p_miss = 1.0 - p_hit
-        l_eff = c_cache + p_miss * c_remote
-        bang_cache.append((p_hit * 100.0, p_miss * 100.0, l_eff, 60000.0 / (l_eff + 1200.0)))
+        l_online = c_hit_online + p_miss * c_miss_alpr
+        l_offline = c_hit_offline + p_miss * c_miss_alpr
+        bang_cache.append((p_hit * 100.0, p_miss * 100.0, l_online, l_offline, 60.0 / (l_online / 1000.0 + t_co_khi_s)))
 
-    return bang_amdahl, so_sanh_luong, bang_cache
+    return bang_amdahl, so_sanh_luong, bang_cache, t_co_khi_s
 
 
 # ===================================================================== 3. ĐỐI SÁNH CHỊU LỖI M1 (V1) vs M2 (V2) (LEC 4)
 def mo_phong_chiu_loi_m1_vs_m2():
-    """Áp cùng một lịch tiêm 6 nguồn lỗi trong phiên T = 3600 giây (1 giờ) lên:
+    """Mô hình giải tích tham số hóa trực tiếp từ hằng số mã nguồn trên cửa sổ T = 3600 giây (1 giờ):
       - Hệ thống M1 (Release V1 ban đầu: chưa dư thừa chéo 2 camera, mất mạng = ngừng phục vụ,
-        mở lại camera chờ cứng 3.0s, tiến trình crash phải khởi động tay ~45s).
+        mở lại camera chờ cứng 3,0s, tiến trình crash chờ người vận hành mở lại ~45s).
       - Hệ thống M2 (Release V2 nâng cấp: dư thừa không gian 2 camera, chuyển mạch Edge Cache ETag,
-        hot-reconnect camera 0.4s, systemd + watchdog tự phục hồi tiến trình).
-    Tính đúng công thức trên bảng trắng của TS. Nguyễn Minh Sơn: TTF, TTR, MTTF, MTTR, Availability, số 9."""
+        hot-reconnect camera 0,4s, systemd RestartSec=2s + nạp mô hình ~11,5s).
+    Hợp các khoảng ngừng chồng lấp (interval union) đúng chuẩn calculate_availability.py."""
     T = 3600.0  # 1 giờ vận hành chuẩn hóa
 
-    # Lịch 6 sự kiện lỗi đại diện đủ 6 nguồn lỗi của Lecture 4 (slide 5):
-    # (thời điểm xảy ra, tên nguồn lỗi, TTR trên M1 [giây], TTR trên M2 [giây], ghi chú cơ chế V2)
+    # Lịch 6 sự kiện lỗi đại diện đủ 6 nguồn lỗi của Lecture 4 (slide 5), TTR tính từ tham số thực của code:
+    # - Sự kiện 4 (2 webcam reset): T_phát_hiện (2,0s) + T_quét_TB (0,25s) + CAMERA_THU_LAI (2,0s) + phơi_sáng (0,4s vs 3,0s) + USB (0,25s) = 4,9s vs 7,5s
+    # - Sự kiện 5 (SIGKILL): systemd RestartSec (2,0s) + nạp Python/NCNN/ONNX & chạy mồi (~11,5s thực đo L7) = 13,5s vs 45,0s mở tay
     lich_loi = [
         (300,  "1. Software (ngoại lệ mô hình biển số ở 1 khung nhiễu)",
          12.0, 0.0,  "MASKED_FAULT: bắt ngoại lệ, chuyển sang FaceID trong cùng lượt (TTR = 0s)"),
@@ -242,25 +328,36 @@ def mo_phong_chiu_loi_m1_vs_m2():
         (1500, "3. Network/Link – đứt kết nối Internet tới Cloud 120s",
          120.0, 0.0, "MASKED_FAULT: Edge Cache ETag duyệt cục bộ + xếp offline_queue.db (TTR = 0s)"),
         (2200, "4. Environment – sụt áp USB làm cả 2 webcam reset ngắn",
-         7.5,  2.4,  "FAILURE tự hồi phục: hot-reconnect giảm chờ phơi sáng 3.0s -> 0.4s"),
+         7.5,  4.9,  "FAILURE tự hồi phục: phát hiện 2,0s + chờ thử lại 2,0s + mở nóng 0,4s + USB 0,5s = 4,9s"),
         (2800, "5. Operations – tiến trình bị kill bất ngờ (SIGKILL)",
-         45.0, 4.2,  "FAILURE tự hồi phục: systemd RestartSec=2s + nạp mô hình tự động"),
+         45.0, 13.5, "FAILURE tự hồi phục: systemd RestartSec=2,0s + nạp mô hình AI & chạy mồi ~11,5s = 13,5s"),
         (3300, "6. Design/Config – thẻ báo mất quẹt tại cổng lúc đang mất mạng",
-         0.0,  0.0,  "An toàn: V2 chặn ngay nhờ đồng bộ trạng thái locked xuống Edge Cache"),
+         0.0,  0.0,  "An toàn: V2 chặn ngay nhờ đồng bộ trạng thái locked/thu hồi xuống Edge Cache"),
     ]
 
     def _tinh_he_thong(idx_ttr):
-        khoang_ngung = []
+        khoang_tho = []
         so_masked = 0
-        for ts, ten, ttr_m1, ttr_m2, _ in lich_loi:
+        for ts, _, ttr_m1, ttr_m2, _ in lich_loi:
             ttr = ttr_m1 if idx_ttr == 1 else ttr_m2
             if ttr > 0:
-                khoang_ngung.append((ts, min(T, ts + ttr), ten))
-            elif (ttr_m1 > 0 and idx_ttr == 2):
+                b, e = max(0.0, float(ts)), min(T, float(ts) + float(ttr))
+                if e > b:
+                    khoang_tho.append((b, e))
+            elif ttr_m1 > 0 and idx_ttr == 2:
                 so_masked += 1
-        n = len(khoang_ngung)
-        s_ttr = sum(e - b for b, e, _ in khoang_ngung)
-        s_ttf = T - s_ttr
+
+        # Hợp các khoảng ngừng chồng lấp (interval union) để ΣTTR không bao giờ vượt quá T
+        hop = []
+        for b, e in sorted(khoang_tho):
+            if hop and b <= hop[-1][1]:
+                hop[-1][1] = max(hop[-1][1], e)
+            else:
+                hop.append([b, e])
+
+        n = len(hop)
+        s_ttr = sum(e - b for b, e in hop)
+        s_ttf = max(0.0, T - s_ttr)
         av = s_ttf / T
         mttr = s_ttr / n if n else 0.0
         mttf = s_ttf / n if n else s_ttf
@@ -278,7 +375,7 @@ def mo_phong_chiu_loi_m1_vs_m2():
 
 def tao_bao_cao_markdown():
     hop_dong = kiem_thu_hop_dong_v_model()
-    bang_amdahl, so_sanh_luong, bang_cache = mo_hinh_hieu_nang_lec32()
+    bang_amdahl, so_sanh_luong, bang_cache, t_co_khi_s = mo_hinh_hieu_nang_lec32()
     lich_loi, m1, m2 = mo_phong_chiu_loi_m1_vs_m2()
 
     ra = [
@@ -294,41 +391,46 @@ def tao_bao_cao_markdown():
 
     ra += [
         "",
-        "## 2. Phân tích Tăng tốc Đa nhân theo Định luật Amdahl (Lecture 3.2)",
+        "## 2. Phân tích Tăng tốc Đa nhân: Trần Lý thuyết Amdahl vs Trần Đồ thị Tác vụ (Task-DAG – Lecture 3.2)",
         "",
-        "| Số nhân cấp phát (p) | Tỷ lệ song song hóa f (%) | Tăng tốc lý thuyết Amdahl S(p) | Tăng tốc CPU đo thực tế | Độ trễ AI cục bộ ước tính (ms) |",
-        "|---:|---:|---:|---:|---:|",
+        "> Ghi chú: Tác vụ AI cục bộ ở làn vào V2 gồm 2 nhánh song song không đối xứng (`ALPR = 144 ms`, `FaceID = 175 ms`) và phần tuần tự `20 ms` (`f = 94,1%`). Trần Amdahl đồng nhất giả định chia nhỏ vô hạn, còn trần Task-DAG thực tế bị chặn bởi nhánh dài nhất `175 ms` (`S_DAG_max = 339 / 195 = 1,74x`).",
+        "",
+        "| Số luồng CPU (p) | Tỷ lệ song song f (%) | Trần Amdahl đồng nhất S(p) | Tăng tốc Task-DAG S_DAG(p) | Tăng tốc vi nhân CPU đo thực tế | Độ trễ AI cục bộ V2 (ms) |",
+        "|---:|---:|---:|---:|---:|---:|",
     ]
-    for p, f_pct, s_lt, s_td, dt_ms in bang_amdahl:
-        ra.append(f"| {p} | {f_pct:.1f}% | {s_lt:.2f}x | {s_td:.2f}x | {dt_ms:.0f} ms |")
+    for p, f_pct, s_am, s_dag, s_td, dt_ms in bang_amdahl:
+        ra.append(f"| {p} | {f_pct:.1f}% | {s_am:.2f}x | **{s_dag:.2f}x** | {s_td:.2f}x | {dt_ms:.0f} ms |")
 
     ra += [
         "",
-        "## 3. Đối sánh Độ trễ Đường găng & Thông năng V1 vs V2 (Lecture 3.2)",
+        "## 3. Đối sánh Độ trễ Quyết định & Thông năng Xử lý vs Làn Vật lý (Lecture 3.2)",
         "",
-        "| Cấu hình vận hành | Độ trễ quẹt thẻ → mở cổng (ms) | Chu kỳ phục vụ 1 xe gồm cơ khí 1,2 s (s) | Thông năng cực đại (xe/phút) |",
-        "|---|---:|---:|---:|",
+        f"| Cấu hình vận hành | Độ trễ quyết định (ms) | Thông năng xử lý máy tính (lượt/phút) | Chu kỳ làn gồm BARRIER_MO_GIAY={t_co_khi_s:.1f}s (s) | Thông năng làn tuần tự (xe/phút) |",
+        "|---|---:|---:|---:|---:|",
     ]
     for ten, ms in so_sanh_luong:
-        chu_ky_s = (ms + 1200.0) / 1000.0
-        thong_nang = 60.0 / chu_ky_s
-        ra.append(f"| {ten} | **{ms:.0f} ms** | {chu_ky_s:.2f} s | **{thong_nang:.1f}** |")
+        tput_cpu = 60000.0 / ms
+        chu_ky_lan_s = ms / 1000.0 + t_co_khi_s
+        tput_lan = 60.0 / chu_ky_lan_s
+        ra.append(f"| {ten} | **{ms:.0f} ms** | {tput_cpu:.1f} | {chu_ky_lan_s:.2f} s | **{tput_lan:.1f}** |")
 
     ra += [
         "",
-        "## 4. Mô hình Toán học Bộ nhớ đệm Biên & Đọc trước: L = C_cache + Pr(miss) × C_remote (Lecture 3.2)",
+        "## 4. Mô hình Toán học Đọc trước trên Luồng Biển số Chính (ALPR_PRIMARY): L_eff = C_hit + Pr(miss) × C_miss",
         "",
-        "| Tỷ lệ trúng Cache/Speculation (%) | Xác suất trượt Pr(miss) (%) | Độ trễ hiệu dụng L_eff (ms) | Thông năng cổng (xe/phút) |",
-        "|---:|---:|---:|---:|",
+        "> Ghi chú: Bảng áp dụng cho luồng biển số chính (`ALPR_PRIMARY`). Khi biển bị che (`L1`) ở lượt đã có `bien_goi_y`, nhánh dự phòng `FACE_BACKUP` cộng thêm `175 ms` trích xuất `buffalo_sc` (`~524 ms` tổng, vẫn nhỏ hơn rất nhiều ngưỡng `S-11 = 1500 ms`).",
+        "",
+        "| Tỷ lệ trúng Speculation (%) | Xác suất trượt Pr(miss) (%) | L_eff chế độ Online (ms) | L_eff chế độ Offline Cache (ms) | Thông năng làn Online (xe/phút) |",
+        "|---:|---:|---:|---:|---:|",
     ]
-    for p_hit, p_miss, l_eff, tput in bang_cache:
-        ra.append(f"| {p_hit:.0f}% | {p_miss:.0f}% | **{l_eff:.1f} ms** | {tput:.1f} |")
+    for p_hit, p_miss, l_on, l_off, tput in bang_cache:
+        ra.append(f"| {p_hit:.0f}% | {p_miss:.0f}% | **{l_on:.1f} ms** | {l_off:.1f} ms | {tput:.1f} |")
 
     ra += [
         "",
-        "## 5. Đối sánh Độ tin cậy & Chịu lỗi Hệ thống M1 (Release V1) vs M2 (Release V2) (Lecture 4)",
+        "## 5. Mô hình Giải tích Độ tin cậy & Chịu lỗi M1 (Release V1) vs M2 (Release V2) (Lecture 4)",
         "",
-        "### 5.1 Kịch bản 6 nguồn lỗi tiêm trên cùng cửa sổ quan sát T = 3600 s (1 giờ)",
+        "### 5.1 Lịch 6 nguồn lỗi chuẩn hóa trên cửa sổ T = 3600 s (tham số TTR trích xuất từ hằng số mã nguồn)",
         "",
         "| Thời điểm (s) | Nguồn lỗi (Lecture 4) | TTR trên M1 (V1) | TTR trên M2 (V2) | Cơ chế xử lý trên bản V2 |",
         "|---:|---|---:|---:|---|",
@@ -338,19 +440,19 @@ def tao_bao_cao_markdown():
 
     ra += [
         "",
-        "### 5.2 Bảng tổng hợp MTTF, MTTR và Availability (theo mẫu bài tập trên lớp)",
+        "### 5.2 Bảng tổng hợp MTTF, MTTR và Availability (mô hình giải tích tham số hóa)",
         "",
         "| Chỉ số đo lường | Hệ thống M1 (Release V1) | Hệ thống M2 (Release V2) | Mức cải thiện V1 → V2 |",
         "|---|---:|---:|---|",
-        f"| Tổng thời gian phiên đo `T` | {m1['T']:.0f} s | {m2['T']:.0f} s | Cùng lịch tiêm lỗi chuẩn hóa |",
-        f"| Số lỗi gây ngừng phục vụ `N` (`FAILURE`) | {m1['N']} lần | **{m2['N']} lần** | Giảm {m1['N'] - m2['N']} lần ngừng nhờ che giấu lỗi |",
+        f"| Tổng thời gian cửa sổ phân tích `T` | {m1['T']:.0f} s | {m2['T']:.0f} s | Cùng lịch tiêm 6 nguồn lỗi |",
+        f"| Số lần ngừng phục vụ `N` (`FAILURE`) | {m1['N']} lần | **{m2['N']} lần** | Giảm {m1['N'] - m2['N']} lần ngừng nhờ che giấu lỗi |",
         f"| Số lỗi được che giấu thành công (`MASKED_FAULT`) | {m1['masked']} lần | **{m2['masked']} lần** | Xe vẫn qua cổng bình thường (`TTR = 0`) |",
         f"| Tổng thời gian chạy tốt `ΣTTF` | {m1['S_TTF']:.1f} s | **{m2['S_TTF']:.1f} s** | +{m2['S_TTF'] - m1['S_TTF']:.1f} s phục vụ |",
         f"| Tổng thời gian ngừng `ΣTTR` | {m1['S_TTR']:.1f} s | **{m2['S_TTR']:.1f} s** | Giảm {(1 - m2['S_TTR'] / m1['S_TTR']) * 100:.1f}% thời gian chết |",
         f"| `MTTF = ΣTTF / N` | {m1['MTTF']:.1f} s | **{m2['MTTF']:.1f} s** | Tăng gấp {m2['MTTF'] / m1['MTTF']:.2f} lần |",
         f"| `MTTR = ΣTTR / N` | {m1['MTTR']:.1f} s | **{m2['MTTR']:.1f} s** | Khôi phục nhanh gấp {m1['MTTR'] / m2['MTTR']:.1f} lần |",
         f"| **Availability = MTTF / (MTTF + MTTR)** | **{m1['A_pct']:.4f}%** | **{m2['A_pct']:.4f}%** | **+{m2['A_pct'] - m1['A_pct']:.4f} điểm %** |",
-        f"| Số chữ số 9 (`Nines = -log10(1 - A)`) | {m1['nines']:.2f} nines | **{m2['nines']:.2f} nines** | Vượt mốc gần 3 chữ số 9 dù tiêm lỗi dày |",
+        f"| Số chữ số 9 (`Nines = -log10(1 - A)`) | {m1['nines']:.2f} nines | **{m2['nines']:.2f} nines** | Tăng +{m2['nines'] - m1['nines']:.2f} nines dưới cùng lịch lỗi |",
     ]
     return hop_dong, "\n".join(ra) + "\n"
 

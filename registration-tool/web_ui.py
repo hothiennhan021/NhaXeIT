@@ -17,6 +17,7 @@ import base64
 import json
 import math
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -36,6 +37,8 @@ SO_ANH_TOI_DA = 60
 
 _km = None
 _khoa_km = threading.Lock()
+_LOCAL_TOKEN = secrets.token_urlsafe(24)
+_SERVER_PORT = 8765
 
 
 def lay_km():
@@ -185,25 +188,32 @@ class XuLy(BaseHTTPRequestHandler):
         return host in ("127.0.0.1", "localhost")
 
     def _origin_hop_le(self):
-        """Chặn POST từ Origin ngoài máy cục bộ."""
+        """Chặn CSRF / tiến trình lạ: bắt buộc POST có Origin khớp đúng cổng cục bộ và token phiên."""
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
-            return True
+            return False
         try:
-            host = urllib.parse.urlparse(origin).hostname
+            p = urllib.parse.urlparse(origin)
         except ValueError:
             return False
-        return host in ("127.0.0.1", "localhost")
+        return p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") and p.port == _SERVER_PORT
+
+    def _token_hop_le(self):
+        tok = (self.headers.get("X-Local-Token") or "").strip()
+        return bool(tok) and secrets.compare_digest(tok, _LOCAL_TOKEN)
 
     def _xu_ly(self, phuong_thuc):
         if not self._host_hop_le():
             return self._gui(403, {"detail": "Chỉ truy cập qua 127.0.0.1"})
-        if phuong_thuc == "POST" and not self._origin_hop_le():
-            return self._gui(403, {"detail": "Origin không hợp lệ"})
         duong = self.path.split("?")[0]
         if phuong_thuc == "GET" and duong in ("/", "/index.html"):
             with open(TRANG_HTML, "rb") as f:
-                return self._gui(200, f.read(), "text/html; charset=utf-8")
+                html_bytes = f.read().replace(b"__LOCAL_SESSION_TOKEN__", _LOCAL_TOKEN.encode("ascii"))
+                return self._gui(200, html_bytes, "text/html; charset=utf-8")
+        if not self._token_hop_le():
+            return self._gui(403, {"detail": "Thiếu hoặc sai phiên cục bộ (hãy tải lại trang trên trình duyệt)"})
+        if phuong_thuc == "POST" and not self._origin_hop_le():
+            return self._gui(403, {"detail": "Origin không hợp lệ"})
         ham = TUYEN.get((phuong_thuc, duong))
         if not ham:
             return self._gui(404, {"detail": "Không có đường dẫn này"})
@@ -254,7 +264,9 @@ def main():
     ap.add_argument("--khong-mo", action="store_true", help="không tự mở trình duyệt")
     a = ap.parse_args()
 
+    global _SERVER_PORT
     port = chon_cong(a.port)
+    _SERVER_PORT = port
     if port != a.port:
         print(f"! Cổng {a.port} đang có chương trình khác dùng -> chuyển sang {port}")
     may = ThreadingHTTPServer(("127.0.0.1", port), XuLy)

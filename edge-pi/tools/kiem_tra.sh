@@ -34,7 +34,8 @@ for d in $CAMS; do
   [ "$kq" = ok ] && dat "camera $ten ($so)" || loi "camera $ten ($so) không mở được – đang có chương trình khác giữ camera? v4l2-ctl --list-devices"
 done
 
-echo "== Mạng (chỉ cần cho main_edge.py)"
-curl -s -o /dev/null -m 5 -w "%{http_code}" https://nha-xe-it.vercel.app >/dev/null 2>&1 && dat "ra được Internet / Vercel" || loi "không tới được nha-xe-it.vercel.app"
+echo "== Mạng (chỉ cần cho main_edge.py / --server)"
+MA_HTTP=$(curl -s -o /dev/null -m 5 -w "%{http_code}" https://nha-xe-it.vercel.app/api/health 2>/dev/null || echo "000")
+[ "$MA_HTTP" = "200" ] && dat "ra được Internet / Vercel (/api/health HTTP 200)" || loi "không tới được nha-xe-it.vercel.app/api/health (HTTP $MA_HTTP)"
 
-echo; [ $LOI -eq 0 ] && echo "→ Tất cả ĐẠT" || echo "→ $LOI mục LỖI, sửa trước khi test"
+echo; [ $LOI -eq 0 ] && { echo "→ Tất cả ĐẠT"; exit 0; } || { echo "→ $LOI mục LỖI, sửa trước khi test"; exit 1; }

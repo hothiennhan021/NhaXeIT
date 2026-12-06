@@ -24,14 +24,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
 import cv2
 import numpy as np
 
-from nhan_dien_bien_so import CameraNen, NhanDienBienSo, sim_bs
+cv2.setNumThreads(2)
+
+from nhan_dien_bien_so import CameraNen, NhanDienBienSo, dung_dinh_dang, sim_bs
 from khuon_mat import NhanDienKhuonMat, doc_anh_thu_muc, sim_km
 from luu_tru import doc_json, ghi_json      # noqa: F401 – ghi nguyên tử, đọc chịu được file hỏng (tram.py dùng lại)
 
 NGUONG_BS = 0.85
+NGUONG_BS_XUNG_DOT = 0.55
 NGUONG_KM = 0.35
 FILE_CU_DAN = "cu_dan.json"
 FILE_BAI_XE = "bai_xe.json"
@@ -77,7 +83,12 @@ def ram_da_dung_mb():
 
 
 def chuan_hoa_bien(b):
-    return b.upper().replace("-", "").replace(".", "").replace(" ", "")
+    return "".join(ch for ch in (b or "").upper() if ("A" <= ch <= "Z") or ("0" <= ch <= "9"))
+
+
+def la_bien_vn(b):
+    s = chuan_hoa_bien(b)
+    return bool(s) and dung_dinh_dang([s])
 
 
 # ------------------------------------------------------------------- đăng ký
@@ -142,7 +153,8 @@ class Demo:
 
     def luu_anh(self, ten, anh):
         duong = os.path.join(THU_MUC_ANH, ten)
-        cv2.imwrite(duong, anh)
+        if not cv2.imwrite(duong, anh):
+            print(f"[ẢNH] Cảnh báo: cv2.imwrite thất bại cho {duong}", flush=True)
         return duong
 
     def doc_bien(self, anh=None, kq_san=None):
@@ -214,25 +226,39 @@ class Demo:
                                  "không thấy mặt, nhìn vào camera rồi quẹt lại", t0)
 
         # So biển đọc được với biển đăng ký. Khớp -> lưu BIỂN ĐĂNG KÝ (tránh lưu biển đọc sai);
-        # không khớp hoặc không đọc được -> không lưu biển, lúc ra xác thực bằng khuôn mặt.
+        # không khớp hoặc bị che -> bắt buộc xác thực khuôn mặt phải đúng chủ thẻ (chặn người lạ nhặt thẻ đi xe khác vào).
         bien_dk = chuan_hoa_bien(cd.get("bien_so", ""))
         s_dk = sim_bs(bien, bien_dk) if bien and bien_dk else None
+        v_mau = self.mau.get(the)
+        s_km_vao = sim_km(v, v_mau) if (v is not None and v_mau is not None) else None
+
         if s_dk is not None and s_dk >= NGUONG_BS:
             bien_luu, ly_do = bien_dk, f"biển khớp đăng ký {bien_dk} (Sim_BS {s_dk:.3f})"
         elif bien and not bien_dk:
-            bien_luu, ly_do = bien, f"biển {bien} (thẻ chưa đăng ký biển)"
-        elif bien:
-            bien_luu, ly_do = "", f"biển {bien} KHÔNG khớp đăng ký {bien_dk}, lúc ra dùng khuôn mặt"
+            if v_mau is None:
+                return self.ket_thuc("VAO", the, cd["ten"], bien, "", None, None, "khuon_mat",
+                                     "TU_CHOI", "thẻ chưa đăng ký biển số và thiếu mẫu khuôn mặt", t0)
+            if s_km_vao is None or s_km_vao < NGUONG_KM:
+                return self.ket_thuc("VAO", the, cd["ten"], bien, "", None, s_km_vao, "khuon_mat",
+                                     "TU_CHOI", "khuôn mặt không đúng chủ thẻ", t0)
+            bien_luu, ly_do = bien, f"biển {bien} (thẻ chưa đăng ký biển, đã khớp mặt)"
         else:
-            bien_luu, ly_do = "", f"{ghi_chu}, lúc ra dùng khuôn mặt"
+            if v_mau is None:
+                return self.ket_thuc("VAO", the, cd["ten"], bien or "", bien_dk, s_dk, None, "khuon_mat",
+                                     "TU_CHOI", "biển số không khớp và thẻ thiếu mẫu khuôn mặt", t0)
+            if s_km_vao is None or s_km_vao < NGUONG_KM:
+                return self.ket_thuc("VAO", the, cd["ten"], bien or "", bien_dk, s_dk, s_km_vao, "khuon_mat",
+                                     "TU_CHOI", "biển số không khớp và khuôn mặt không đúng chủ thẻ", t0)
+            if bien:
+                bien_luu, ly_do = "", f"biển {bien} KHÔNG khớp đăng ký {bien_dk}, đã xác thực mặt chủ thẻ"
+            else:
+                bien_luu, ly_do = "", f"{ghi_chu}, đã xác thực mặt chủ thẻ"
 
-        duong_v = os.path.join(THU_MUC_ANH, f"{gio}_{the}_vao_mat.npy")
-        np.save(duong_v, v)
-        self.bai_xe[the] = {"bien_so": bien_luu, "vector_mat": duong_v, "gio_vao": gio,
+        self.bai_xe[the] = {"bien_so": bien_luu, "gio_vao": gio,
                             "anh_bien": self.luu_anh(f"{gio}_{the}_vao_bien.jpg", anh_b),
                             "anh_mat": self.luu_anh(f"{gio}_{the}_vao_mat.jpg", anh_m)}
         ghi_json(FILE_BAI_XE, self.bai_xe)
-        return self.ket_thuc("VAO", the, cd["ten"], bien or "", bien_luu, s_dk, None, "-", "CHO_VAO", ly_do, t0)
+        return self.ket_thuc("VAO", the, cd["ten"], bien or "", bien_luu, s_dk, s_km_vao, "-", "CHO_VAO", ly_do, t0)
 
     def xe_ra(self, the, anh_bien_san=None, kq_bien_san=None):
         t0 = time.perf_counter()
@@ -249,7 +275,10 @@ class Demo:
         _, bien, ms_b, ghi_chu = self.doc_bien(anh_b, kq_san=kq_bien_san)
         self.luu_anh(f"{gio}_{the}_ra_bien.jpg", anh_b)
         bien_vao = chuan_hoa_bien(luot.get("bien_so", ""))
+        bien_dk = chuan_hoa_bien(cd.get("bien_so", ""))
+        bien_doi_chieu = bien_vao or bien_dk
         s_bs = sim_bs(bien, bien_vao) if bien and bien_vao else None
+        s_bs_dc = sim_bs(bien, bien_doi_chieu) if bien and bien_doi_chieu else None
         nhan_spec = " [ĐỌC TRƯỚC]" if kq_bien_san is not None else ""
         print(f"     biển {ms_b:.0f} ms{nhan_spec}: {bien or ghi_chu}" + (f", Sim_BS = {s_bs:.3f}" if s_bs is not None else ""))
         if s_bs is not None and s_bs >= NGUONG_BS:
@@ -262,6 +291,20 @@ class Demo:
                 "spec_hit": int(bool(kq_bien_san is not None)),
             }
             return self.cho_ra(the, cd, bien, luot, s_bs, None, "bien_so", t0)
+
+        # P0-01: Bảng quyết định biển số 3 trạng thái ở chiều RA.
+        # Nếu camera đọc rõ một biển số Việt Nam hợp lệ nhưng khác hẳn xe đăng ký (< 55%), từ chối cứng (chặn tráo xe).
+        if bien and bien_doi_chieu and la_bien_vn(bien) and s_bs_dc is not None and s_bs_dc < NGUONG_BS_XUNG_DOT:
+            self.stage_cuoi = {
+                "chup_ms": round(chup_ms, 1),
+                "bien_ms": round(self._kq_bien_cuoi.get("bien_ms", 0.0), 1),
+                "ky_tu_ms": round(self._kq_bien_cuoi.get("ky_tu_ms", 0.0), 1),
+                "mat_ms": 0.0,
+                "mang_ms": 0.0,
+                "spec_hit": int(bool(kq_bien_san is not None)),
+            }
+            return self.ket_thuc("RA", the, cd["ten"], bien, luot["bien_so"], s_bs_dc, None, "bien_so",
+                                 "TU_CHOI", f"biển xe ra ({bien}) khác xe đăng ký ({bien_doi_chieu})", t0)
 
         # Luồng dự phòng: khuôn mặt, so với vector mẫu của chủ thẻ
         t_cm = time.perf_counter()

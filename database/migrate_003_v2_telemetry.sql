@@ -13,3 +13,28 @@ CREATE TABLE IF NOT EXISTS edge_telemetry (
     service_availability_pct DOUBLE PRECISION,
     detail_json TEXT
 );
+
+-- Nâng cấp an toàn idx_cards_uid_upper và idx_vehicles_plate_norm lên UNIQUE INDEX nếu dữ liệu hiện hữu không trùng
+DROP INDEX IF EXISTS idx_face_embeddings_hnsw;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM cards GROUP BY UPPER(TRIM(uid_rfid)) HAVING COUNT(*) > 1
+    ) THEN
+        DROP INDEX IF EXISTS idx_cards_uid_upper;
+        CREATE UNIQUE INDEX idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
+    ELSE
+        RAISE NOTICE 'Phát hiện UID trùng chuẩn hóa trong cards -> giữ index thường để đối soát thủ công';
+        CREATE INDEX IF NOT EXISTS idx_cards_uid_upper ON cards(UPPER(TRIM(uid_rfid)));
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM vehicles GROUP BY REGEXP_REPLACE(UPPER(plate_number), '[^A-Z0-9]', '', 'g') HAVING COUNT(*) > 1
+    ) THEN
+        DROP INDEX IF EXISTS idx_vehicles_plate_norm;
+        CREATE UNIQUE INDEX idx_vehicles_plate_norm ON vehicles(REGEXP_REPLACE(UPPER(plate_number), '[^A-Z0-9]', '', 'g'));
+    ELSE
+        RAISE NOTICE 'Phát hiện biển số trùng chuẩn hóa trong vehicles -> giữ index thường để đối soát thủ công';
+        CREATE INDEX IF NOT EXISTS idx_vehicles_plate_norm ON vehicles(REGEXP_REPLACE(UPPER(plate_number), '[^A-Z0-9]', '', 'g'));
+    END IF;
+END $$;

@@ -15,19 +15,23 @@ WorkingDirectory=__NHAXE_DIR__
 Environment="DISPLAY=:0"
 Environment="XAUTHORITY=/home/__NHAXE_USER__/.Xauthority"
 Environment="PYTHONUNBUFFERED=1"
+Environment="OMP_NUM_THREADS=2"
+Environment="OPENBLAS_NUM_THREADS=2"
+EnvironmentFile=-/etc/default/nhaxe-tram
 
-# Ưu tiên lập lịch CPU và bộ nhớ cho tiến trình điều khiển cổng thời gian thực (Lecture 5)
+# Ưu tiên trọng số lập lịch CFS (Nice=-5) và bảo vệ khỏi OOM Killer cho tiến trình cổng biên (Lecture 5)
 Nice=-5
 OOMScoreAdjust=-500
 
-ExecStart=/home/__NHAXE_USER__/nhaxe_env/bin/python -u __NHAXE_DIR__/tram_gui.py --server --toan-man-hinh
+# Tự dò DISPLAY và XAUTHORITY động của phiên đồ họa đang chạy (tương thích cả X11 lẫn Wayland/Mutter sau mỗi lần boot)
+ExecStart=/bin/sh -c 'UID_CUR=$(id -u); export XDG_RUNTIME_DIR="/run/user/$UID_CUR"; for S in /tmp/.X11-unix/X*; do if [ -S "$S" ]; then export DISPLAY=":${S##*/X}"; break; fi; done; for XA in "/run/user/$UID_CUR/Xauthority" /run/user/$UID_CUR/.mutter-Xwaylandauth.* "$HOME/.Xauthority"; do if [ -f "$XA" ]; then export XAUTHORITY="$XA"; break; fi; done; exec /home/__NHAXE_USER__/nhaxe_env/bin/python -u __NHAXE_DIR__/tram_gui.py --server --toan-man-hinh'
 
 # Ghi nhận FAILURE vào ft_log.db khi tiến trình dừng bất thường để tính chính xác MTTR & Availability (Lecture 4)
 ExecStopPost=/bin/sh -c 'if [ "$SERVICE_RESULT" != "success" ]; then /home/__NHAXE_USER__/nhaxe_env/bin/python __NHAXE_DIR__/tools/ft.py loi tien_trinh "systemd ghi nhan dung bat thuong ($SERVICE_RESULT/$EXIT_STATUS) - tu khoi dong lai"; fi'
 
 Restart=on-failure
 RestartSec=2
-TimeoutStopSec=10
+TimeoutStopSec=15
 
 [Install]
 WantedBy=graphical.target

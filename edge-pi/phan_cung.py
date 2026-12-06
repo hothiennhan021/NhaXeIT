@@ -45,9 +45,10 @@ class DauDocTheThat:
 
     def _kiem_tra_dinh_ky(self):
         """2 s/lần: chip chết → ok=False, thử khởi tạo lại (MFRC522_Init) tới khi sống lại."""
-        if time.time() - self._luc_kiem < 2.0:
+        bay_gio = time.monotonic()
+        if bay_gio - self._luc_kiem < 2.0:
             return
-        self._luc_kiem = time.time()
+        self._luc_kiem = bay_gio
         if self._con_song():
             if not self.ok:
                 try:
@@ -81,14 +82,14 @@ class DauDocTheThat:
             return None
 
     def _doc(self, cho_giay):
-        han = time.time() + cho_giay
-        while time.time() < han:
+        han = time.monotonic() + cho_giay
+        while time.monotonic() < han:
             st, _ = self.r.MFRC522_Request(self.r.PICC_REQIDL)
             if st == self.r.MI_OK:
                 st, uid = self.r.MFRC522_Anticoll()
                 if st == self.r.MI_OK and len(uid) >= 4:
                     ma = "".join(f"{b:02X}" for b in uid[:4])
-                    bay_gio = time.time()
+                    bay_gio = time.monotonic()
                     if ma == self.uid_cuoi and bay_gio - self.luc_cuoi < cf.RFID_CHONG_DOI_GIAY:
                         self.luc_cuoi = bay_gio
                         return None                     # vẫn là lần quẹt cũ
@@ -105,27 +106,52 @@ class DauDocTheThat:
 
 
 class DauDocTheGiaLap:
-    """Gõ mã thẻ + Enter thay cho quẹt thẻ. Gõ q để thoát."""
+    """Gõ mã thẻ + Enter thay cho quẹt thẻ (chỉ khi stdin là terminal tương tác).
+    Nếu rơi vào đây do RC522 lỗi lúc khởi động (loi_phan_cung=True), vẫn giữ ok=False để GiamSat ghi nhận
+    trung thực FAILURE 'rfid' và tự thử gắn lại DauDocTheThat mỗi 2 s nếu dây SPI được cắm lại."""
     ten = "giả lập (bàn phím)"
 
-    def __init__(self):
+    def __init__(self, loi_phan_cung=False):
         self.q = queue.Queue()
-        threading.Thread(target=self._nghe, daemon=True).start()
+        self.loi_phan_cung = bool(loi_phan_cung)
+        self.ok = not self.loi_phan_cung
+        self._that = None
+        self._luc_thu_lai = time.monotonic()
+        if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+            threading.Thread(target=self._nghe, daemon=True).start()
 
     def _nghe(self):
-        for dong in sys.stdin:
-            dong = dong.strip()
-            if dong:
-                self.q.put(dong)
+        try:
+            for dong in sys.stdin:
+                dong = dong.strip()
+                if dong:
+                    self.q.put(dong)
+        except Exception:                               # noqa: BLE001
+            pass
 
     def doc(self, cho_giay=0.1):
+        if self._that is not None:
+            uid = self._that.doc(cho_giay)
+            self.ok = self._that.ok
+            return uid
+        if self.loi_phan_cung and (time.monotonic() - self._luc_thu_lai) >= 2.0:
+            self._luc_thu_lai = time.monotonic()
+            try:
+                self._that = DauDocTheThat()
+                self.ok = True
+                self.ten = self._that.ten
+                print("[RFID] Đã nhận lại RC522 thật qua SPI!", flush=True)
+                return self._that.doc(cho_giay)
+            except Exception:                           # noqa: BLE001
+                self.ok = False
         try:
             return self.q.get(timeout=cho_giay)
         except queue.Empty:
             return None
 
     def dong(self):
-        pass
+        if self._that is not None:
+            self._that.dong()
 
 
 def tao_dau_doc(gia_lap=False):
@@ -133,8 +159,16 @@ def tao_dau_doc(gia_lap=False):
         try:
             return DauDocTheThat()
         except Exception as e:
+            co_spi = False
+            try:
+                import os
+                co_spi = os.path.exists(f"/dev/spidev{cf.RFID_SPI_BUS}.{cf.RFID_SPI_DEVICE}")
+            except Exception:
+                pass
             print(f"[RFID] Không dùng được RC522 ({type(e).__name__}: {e}) → chuyển sang giả lập")
-    return DauDocTheGiaLap()
+            # Trên Pi có /dev/spidev (chế độ thật không truyền --gia-lap), đánh dấu lỗi phần cứng để tự thử lại
+            return DauDocTheGiaLap(loi_phan_cung=co_spi)
+    return DauDocTheGiaLap(loi_phan_cung=False)
 
 
 # ============================================================ Bảng thông báo
@@ -176,7 +210,13 @@ class BarrierThat:
         self._hen = None
         self._khoa = threading.Lock()
         self._the_he = 0
+        self._dang_mo = False
+        self.luc_dong_cuoi = 0.0
+        self.ok = True
         self.dong()
+
+    def dang_mo(self):
+        return self._dang_mo
 
     def _ngat_xung_sau(self, the_he):
         time.sleep(0.6)                       # đợi servo quay xong
@@ -200,6 +240,7 @@ class BarrierThat:
             if self._hen:
                 self._hen.cancel()
             self.servo.angle = cf.SERVO_GOC_MO    # gửi lệnh ngay (đây là mốc đo độ trễ)
+            self._dang_mo = True
             # self.dong tra cứu lúc hẹn giờ chạy → vẫn đi qua bản bọc của tram_gui.py nếu có
             self._hen = threading.Timer(cf.BARRIER_MO_GIAY, lambda: self.dong(chi_khi=g))
             self._hen.daemon = True
@@ -218,6 +259,8 @@ class BarrierThat:
                 self._hen.cancel()
                 self._hen = None
             self.servo.angle = cf.SERVO_GOC_DONG
+            self._dang_mo = False
+            self.luc_dong_cuoi = time.monotonic()
         self._ngat_xung_sau(g)
         return True
 
@@ -232,11 +275,17 @@ class BarrierThat:
 class BarrierGiaLap:
     ten = "giả lập (in màn hình)"
 
-    def __init__(self):
+    def __init__(self, loi_phan_cung=False):
         self._hen = None
         self._khoa = threading.Lock()
         self._the_he = 0
+        self._dang_mo = False
+        self.luc_dong_cuoi = 0.0
+        self.ok = not bool(loi_phan_cung)
         print("[BARRIER] ĐÓNG")
+
+    def dang_mo(self):
+        return self._dang_mo
 
     def mo(self):
         with self._khoa:
@@ -244,6 +293,7 @@ class BarrierGiaLap:
             g = self._the_he
             if self._hen:
                 self._hen.cancel()
+            self._dang_mo = True
             print(f"[BARRIER] MỞ (tự đóng sau {cf.BARRIER_MO_GIAY:g} s)", flush=True)
             self._hen = threading.Timer(cf.BARRIER_MO_GIAY, lambda: self.dong(chi_khi=g))
             self._hen.daemon = True
@@ -257,6 +307,8 @@ class BarrierGiaLap:
             if self._hen:
                 self._hen.cancel()
                 self._hen = None
+            self._dang_mo = False
+            self.luc_dong_cuoi = time.monotonic()
         print("[BARRIER] ĐÓNG", flush=True)
         return True
 
@@ -269,5 +321,12 @@ def tao_barrier(gia_lap=False):
         try:
             return BarrierThat()
         except Exception as e:
+            co_gpio = False
+            try:
+                import os
+                co_gpio = os.path.exists("/dev/gpiochip0")
+            except Exception:
+                pass
             print(f"[BARRIER] Không dùng được servo ({type(e).__name__}: {e}) → chuyển sang giả lập")
-    return BarrierGiaLap()
+            return BarrierGiaLap(loi_phan_cung=co_gpio)
+    return BarrierGiaLap(loi_phan_cung=False)

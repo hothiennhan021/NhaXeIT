@@ -28,7 +28,7 @@ Ghi chú:
     Bản cũ (SimpleMFRC522) gửi 5 byte gồm cả byte kiểm tra → thẻ đã nhập trên web theo
     bản cũ sẽ không khớp.
   - Vector mặt chỉ bỏ qua khi biển đọc được ĐÚNG ĐỊNH DẠNG và chắc chắn server sẽ khớp biển (so với
-    biển đăng ký gợi ý, cùng công thức difflib với server; không có gợi ý thì xét PLATE_CONF_MIN).
+    biển đăng ký gợi ý, cùng công thức Levenshtein với server; không có gợi ý thì xét PLATE_CONF_MIN).
     Đoán sai (server từ chối vì biển lệch mà chưa có mặt) → lấy mặt rồi gửi lại 1 lần.
   - Ngưỡng khuôn mặt ở server là 35 % (FACE_THRESHOLD, cosine 0,35) – khớp trạm.
   - sim_bs / sim_km server trả về theo thang 0–100.
@@ -38,6 +38,9 @@ import sys
 import time
 import uuid
 
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
 os.chdir(os.path.dirname(os.path.abspath(__file__)))   # để tìm được models/
 sys.path.insert(0, os.getcwd())
 
@@ -45,7 +48,7 @@ import requests                                          # noqa: E402
 
 import config as cf                                      # noqa: E402
 import phan_cung as pc                                   # noqa: E402
-from nhan_dien_bien_so import NhanDienBienSo, CameraNen, sim_bs  # noqa: E402
+from nhan_dien_bien_so import NhanDienBienSo, CameraNen, dung_dinh_dang, sim_bs  # noqa: E402
 from tram import chon_cam_mat, ten_cam                   # noqa: E402
 from khuon_mat import NhanDienKhuonMat                   # noqa: E402
 
@@ -73,7 +76,8 @@ DIRECTION      = "IN"       # "IN" hoặc "OUT"
 CAMERA_PLATE   = cf.CAM_BIEN   # webcam biển số
 CAMERA_FACE    = cf.CAM_MAT    # webcam khuôn mặt; None hoặc không mở được → dùng chung webcam biển
 PLATE_CONF_MIN = 0.85       # không có biển gợi ý: độ tin cậy khung biển dưới ngưỡng này → lấy thêm vector mặt
-NGUONG_BIEN_SERVER = 85.0   # server cho qua bằng biển khi sim_bs (difflib, thang 0–100) ≥ ngưỡng này
+NGUONG_BIEN_SERVER = 85.0   # server cho qua bằng biển khi sim_bs (Levenshtein, thang 0–100) ≥ ngưỡng này
+NGUONG_BIEN_XUNG_DOT = 55.0 # chiều RA đọc rõ biển VN hợp lệ nhưng sim_bs < 55% → từ chối cứng (chặn tráo xe)
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -118,7 +122,12 @@ def tao_session():
 
 
 def chuan_bien(b):
-    return (b or "").replace(".", "").replace("-", "").replace(" ", "").upper()
+    return "".join(ch for ch in (b or "").upper() if ("A" <= ch <= "Z") or ("0" <= ch <= "9"))
+
+
+def la_bien_vn(b):
+    s = chuan_bien(b)
+    return bool(s) and dung_dinh_dang([s])
 
 
 def ty_le_bien(a, b):
@@ -219,7 +228,7 @@ def thu_thap(frame, frame_face, plate_model, face_model, bien_goi_y=None, kq_bie
     }
 
 
-def tao_payload(uid_rfid, direction, gate_id, tt):
+def tao_payload(uid_rfid, direction, gate_id, tt, lane_mode="auto", occurred_at=None):
     return {
         "event_id": f"EVT-{gate_id}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
         "gate_id": gate_id,
@@ -227,6 +236,8 @@ def tao_payload(uid_rfid, direction, gate_id, tt):
         "direction": direction,
         "plate_read": (tt["plate"][:20] if tt["plate"] else None),
         "face_embedding": tt["face_vec"].tolist() if tt["face_vec"] is not None else None,
+        "lane_mode": lane_mode,
+        "occurred_at": round(float(occurred_at if occurred_at is not None else time.time()), 3),
     }
 
 
