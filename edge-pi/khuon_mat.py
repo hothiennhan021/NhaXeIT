@@ -91,26 +91,93 @@ class NhanDienKhuonMat:
                 pass
         self.app.get(np.zeros((480, 640, 3), np.uint8))       # khởi động
         self.thoi_gian_ms = 0.0
+        self.chat_luong_cuoi = {}
 
-    def vector(self, khung):
-        """Phát hiện mặt, chọn mặt lớn nhất, trả về vector 512 chiều (đã chuẩn hóa).
-        Trả về None nếu không thấy mặt."""
+    @staticmethod
+    def _tang_sang_clahe_bgr(khung):
+        """Cân bằng độ chói cục bộ LAB-CLAHE: cứu khung hình thiếu sáng nặng (Phase 5–6 / hầm tối)."""
+        lab = cv2.cvtColor(khung, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        return cv2.cvtColor(cv2.merge((clahe.apply(l_chan), a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _diem_chat_luong_mat(f):
+        """Điểm hữu ích sinh trắc học kết hợp độ tin cậy phát hiện, chuẩn L2 đặc trưng
+        (MagFace/AdaFace FIQA – ISO/IEC 29794-5:2024) và độ cân đối chính diện của 5 điểm mốc kps."""
+        x1, y1, x2, y2 = [float(v) for v in f.bbox[:4]]
+        dien_tich = max(1.0, (x2 - x1) * (y2 - y1))
+        raw_det = getattr(f, "det_score", None)
+        det_sc = float(0.8 if raw_det is None else raw_det)
+        emb_norm = float(getattr(f, "embedding_norm", 0.0) or 0.0)
+        if emb_norm <= 0.0 and getattr(f, "embedding", None) is not None:
+            emb_norm = float(np.linalg.norm(f.embedding))
+        he_so_norm = min(1.25, max(0.5, emb_norm / 18.0)) if emb_norm > 0 else 1.0
+        he_so_goc = 1.0
+        kps = getattr(f, "kps", None)
+        if kps is not None and len(kps) >= 3:
+            # kps[0]: mắt trái, kps[1]: mắt phải, kps[2]: chóp mũi -> đối xứng ngang cao khi nhìn thẳng
+            kc_mat = abs(float(kps[1][0]) - float(kps[0][0]))
+            if kc_mat > 2.0:
+                lech_mui = abs(((float(kps[0][0]) + float(kps[1][0])) * 0.5) - float(kps[2][0])) / kc_mat
+                he_so_goc = max(0.65, 1.0 - 0.5 * min(1.0, lech_mui))
+        diem_fiqa = (0.5 + 0.5 * det_sc) * he_so_norm * he_so_goc
+        return dien_tich, diem_fiqa, {
+            "det_score": round(det_sc, 3),
+            "embedding_norm": round(emb_norm, 2),
+            "pose_factor": round(he_so_goc, 3),
+        }
+
+    def vector_va_chat_luong(self, khung):
+        """Phát hiện mặt chủ thể gần cổng nhất (diện tích >= 75% mặt lớn nhất, phân xử đồng hạng bằng điểm FIQA)
+        và trả nguyên tử (vector_512d, thong_tin_chat_luong) bên trong khóa luồng _khoa_chay."""
+        if khung is None or getattr(khung, "size", 0) == 0:
+            return None, {}
+        bat_clahe = True
+        try:
+            import config as _cf
+            bat_clahe = bool(getattr(_cf, "BAT_CLAHE_MAT_TOI", True))
+        except Exception:
+            bat_clahe = True
         with self._khoa_chay:
             s = time.perf_counter()
             mat = self.app.get(khung)
+            dung_clahe = False
+            if (not mat and bat_clahe and khung.ndim == 3 and khung.shape[2] == 3
+                    and khung.dtype == np.uint8 and float(np.mean(khung)) < 75.0):
+                mat = self.app.get(self._tang_sang_clahe_bgr(khung))
+                dung_clahe = bool(mat)
+            if not mat:
+                self.thoi_gian_ms = (time.perf_counter() - s) * 1000
+                self.chat_luong_cuoi = {}
+                return None, {}
+            danh_gia = [(f, *self._diem_chat_luong_mat(f)) for f in mat]
+            dt_lon_nhat = max(item[1] for item in danh_gia)
+            tien_canh = [item for item in danh_gia if item[1] >= 0.75 * dt_lon_nhat]
+            tot_nhat, _, _, chi_tiet = max(tien_canh, key=lambda item: item[1] * item[2])
+            vec = tot_nhat.normed_embedding
+            chi_tiet["clahe_rescued"] = dung_clahe
+            self.chat_luong_cuoi = dict(chi_tiet)
             self.thoi_gian_ms = (time.perf_counter() - s) * 1000
-        if not mat:
-            return None
-        lon_nhat = max(mat, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-        return lon_nhat.normed_embedding
+            return vec, chi_tiet
+
+    def vector(self, khung):
+        """Phát hiện mặt, trả về vector 512 chiều (đã chuẩn hóa), hoặc None nếu không thấy mặt."""
+        return self.vector_va_chat_luong(khung)[0]
 
     def vector_mau(self, ds_anh):
-        """Vector mẫu từ nhiều ảnh của cùng 1 người (trung bình rồi chuẩn hóa).
+        """Vector mẫu từ nhiều ảnh của cùng 1 người (trung bình có trọng số chất lượng FIQA rồi chuẩn hóa).
         Ảnh không thấy mặt bị bỏ qua. Trả về (vector, số ảnh dùng được)."""
-        ds = [v for v in (self.vector(a) for a in ds_anh) if v is not None]
+        ds, trong_so = [], []
+        for a in ds_anh:
+            v, info = self.vector_va_chat_luong(a)
+            if v is not None:
+                norm_q = float((info or {}).get("embedding_norm") or 18.0)
+                ds.append(v)
+                trong_so.append(max(0.5, min(1.5, norm_q / 18.0)))
         if not ds:
             return None, 0
-        tb = np.mean(ds, axis=0)
+        tb = np.average(ds, axis=0, weights=trong_so)
         do_dai = float(np.linalg.norm(tb))
         return (tb / do_dai, len(ds)) if do_dai > 0 else (None, 0)
 

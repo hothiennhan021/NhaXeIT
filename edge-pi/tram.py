@@ -569,7 +569,7 @@ class Tram:
             if sim_bs_val >= self.me.NGUONG_BIEN_SERVER:
                 return {"result": "ALLOWED", "reason": "Biển số khớp (cache biên)", "user": ten_cd,
                         "apartment": can_ho, "sim_bs": sim_bs_val, "auth": "OFFLINE_CACHE"}
-            if (chieu_luot == "ra" and bien_dk_sv and bien_doc
+            if (chieu_luot == "ra" and not tt.get("clahe_rescued") and bien_dk_sv and bien_doc
                     and self.me.la_bien_vn(bien_doc) and sim_bs_val < self.me.NGUONG_BIEN_XUNG_DOT):
                 return {"result": "DENIED", "reason": f"Biển xe ra ({bien_doc}) khác xe đăng ký ({bien_dk_sv})",
                         "user": ten_cd, "apartment": can_ho, "sim_bs": sim_bs_val, "auth": "OFFLINE_CACHE"}
@@ -604,7 +604,7 @@ class Tram:
         if sim_bs >= self.me.NGUONG_BIEN_SERVER:
             return {"result": "ALLOWED", "reason": "Biển số khớp (cục bộ)", "user": cd["ten"],
                     "sim_bs": sim_bs, "auth": "OFFLINE_CACHE"}
-        if (chieu_luot == "ra" and bien_dk_cb and bien_doc
+        if (chieu_luot == "ra" and not tt.get("clahe_rescued") and bien_dk_cb and bien_doc
                 and self.me.la_bien_vn(bien_doc) and sim_bs < self.me.NGUONG_BIEN_XUNG_DOT):
             return {"result": "DENIED", "reason": f"Biển xe ra ({bien_doc}) khác xe đăng ký ({bien_dk_cb})",
                     "user": cd["ten"], "sim_bs": sim_bs, "auth": "OFFLINE_CACHE"}
@@ -704,6 +704,7 @@ class Tram:
                         bien_dk_sv = data.get("plate_registered") or ""
                         xung_dot_bien_ra = (
                             chieu == "ra"
+                            and not tt.get("clahe_rescued")
                             and bien_dk_sv
                             and tt.get("plate")
                             and self.me.la_bien_vn(tt["plate"])

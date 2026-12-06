@@ -12,8 +12,8 @@ CREATE TABLE IF NOT EXISTS users (
     full_name VARCHAR(100) NOT NULL,
     apartment VARCHAR(50) NOT NULL,               -- Căn hộ (VD: P.1204 - Tòa A)
     phone VARCHAR(20),
-    username VARCHAR(50) UNIQUE,
-    password_hash VARCHAR(255),
+    username VARCHAR(50) UNIQUE,                  -- Dự phòng mở rộng tài khoản theo cá nhân (hiện dùng khóa tĩnh ADMIN_KEY cho Serverless)
+    password_hash VARCHAR(255),                   -- Để NULL khi xác thực phi trạng thái qua biến môi trường ADMIN_KEY
     role VARCHAR(20) DEFAULT 'resident' CHECK (role IN ('resident', 'admin', 'security')),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS face_embeddings (
     face_id SERIAL PRIMARY KEY,
     user_id INT REFERENCES users(user_id) ON DELETE CASCADE,
     embedding vector(512) NOT NULL,               -- 512 chiều trích xuất từ ArcFace / MobileFaceNet (buffalo_sc)
-    image_path VARCHAR(255),                      -- Đường dẫn ảnh mẫu khuôn mặt
+    image_path VARCHAR(255),                      -- Để NULL trên Cloud (Privacy-by-Design: ảnh gốc giữ cục bộ tại máy đăng ký)
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS face_embeddings (
 CREATE TABLE IF NOT EXISTS gates (
     gate_id SERIAL PRIMARY KEY,
     name VARCHAR(50) NOT NULL,                    -- VD: Cổng Vào 01 (Làn Xe Máy)
-    api_key_hash VARCHAR(255),                    -- Xác thực kết nối từ Edge Controller
+    api_key_hash VARCHAR(255),                    -- Dự phòng định danh khóa riêng từng cổng (hiện đối chiếu DEVICE_API_KEY hằng thời gian)
     status VARCHAR(20) DEFAULT 'active' CHECK (status IN ('active', 'maintenance', 'inactive'))
 );
 
@@ -71,8 +71,8 @@ CREATE TABLE IF NOT EXISTS parking_logs (
     face_used BOOLEAN DEFAULT FALSE,              -- True nếu phải kích hoạt AI nhận diện mặt dự phòng
     result VARCHAR(10) NOT NULL CHECK (result IN ('ALLOWED', 'DENIED')),
     reason VARCHAR(255),                          -- Lý do từ chối (VD: Thẻ bị khóa, Biển số không khớp,...)
-    plate_image_path VARCHAR(255),                -- Ảnh chụp biển số lúc vào/ra
-    face_image_path VARCHAR(255),                 -- Ảnh chụp khuôn mặt (nếu có kích hoạt)
+    plate_image_path VARCHAR(255),                -- Để NULL trên Cloud (ảnh tạm lưu trên RAMDISK /dev/shm tại biên, bảo vệ quyền riêng tư)
+    face_image_path VARCHAR(255),                 -- Để NULL trên Cloud (chỉ truyền vector 512 chiều một chiều, không truyền ảnh mặt)
     event_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_parking_logs_plate ON parking_logs(plate_read);
 -- ==============================================================================
 
 INSERT INTO users (user_id, full_name, apartment, phone, username, password_hash, role) VALUES
-(1, 'Ban Quản Lý Chung Cư', 'BQL-01', '0901234567', 'admin', 'pbkdf2:sha256:admin', 'admin')
+(1, 'Ban Quản Lý Chung Cư', 'BQL-01', '0901234567', 'admin', NULL, 'admin')
 ON CONFLICT (user_id) DO NOTHING;
 
 INSERT INTO gates (gate_id, name, api_key_hash, status) VALUES

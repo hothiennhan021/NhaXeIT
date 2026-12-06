@@ -4,7 +4,9 @@ import json
 import time
 import math
 import hashlib
+import ipaddress
 import threading
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from psycopg2 import pool as pg_pool, OperationalError, InterfaceError
 from psycopg2.errors import UniqueViolation
@@ -146,6 +148,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Auth-Throttle", "Server-Timing", "ETag"],
 )
 
 
@@ -161,14 +164,115 @@ async def add_server_timing(request: Request, call_next):
     return response
 
 
-def require_admin(x_admin_key: str = Header(default="")):
-    if not ADMIN_KEY or not hmac.compare_digest(x_admin_key.encode("utf-8"), ADMIN_KEY.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="Sai hoặc thiếu ADMIN KEY")
+_AUTH_FAIL_LOCK = threading.Lock()
+_AUTH_FAIL_BUCKETS: "OrderedDict[tuple[str, str], deque[float]]" = OrderedDict()
+_AUTH_OVERFLOW_FAILS: "deque[float]" = deque()
+_AUTH_FAIL_WINDOW_S = 60.0
+_AUTH_FAIL_LIMIT = 30
+_AUTH_FAIL_MAX_BUCKETS = 2048
 
 
-def require_device(x_api_key: str = Header(default="")):
-    if not DEVICE_KEY or not hmac.compare_digest(x_api_key.encode("utf-8"), DEVICE_KEY.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="Sai hoặc thiếu DEVICE API KEY")
+def _canon_ip(raw: str) -> Optional[str]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(s)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return str(ip_obj)
+    except ValueError:
+        return None
+
+
+_ON_VERCEL = bool(os.getenv("VERCEL"))
+_TRUSTED_PROXIES = {
+    cip for cip in (_canon_ip(ip) for ip in os.getenv("TRUSTED_PROXIES", "").split(",")) if cip is not None
+}
+
+
+def _client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "local"
+    raw_peer = str(request.client.host)[:64] if (request.client and request.client.host) else ""
+    peer_ip = _canon_ip(raw_peer) or raw_peer
+    if _ON_VERCEL:
+        v_fwd = _canon_ip((request.headers.get("x-vercel-forwarded-for") or "").split(",")[0])
+        if v_fwd:
+            return v_fwd
+        real_ip = _canon_ip(request.headers.get("x-real-ip") or "")
+        if real_ip:
+            return real_ip
+    elif peer_ip and peer_ip in _TRUSTED_PROXIES:
+        # Duyệt chuỗi X-Forwarded-For từ phải sang trái (từ proxy tin cậy đi vào) để bỏ qua các mục giả mạo phía trái do client tự chèn
+        xff_parts = [p.strip() for p in (request.headers.get("x-forwarded-for") or "").split(",") if p.strip()]
+        for cand in reversed(xff_parts):
+            cip = _canon_ip(cand)
+            if cip and cip not in _TRUSTED_PROXIES:
+                return cip
+        real_ip = _canon_ip(request.headers.get("x-real-ip") or "")
+        if real_ip:
+            return real_ip
+    return peer_ip or "unknown"
+
+
+def _verify_key_with_guard(scope: str, provided: str, expected: str, detail_401: str, request: Optional[Request]):
+    """So khớp khóa hằng thời gian kèm giới hạn tốc độ cục bộ O(1) trên từng instance (không gọi CSDL để bảo vệ pool Neon):
+    khóa hợp lệ luôn được phép qua ngay cả khi dùng chung NAT/proxy; chỉ các yêu cầu sai khóa mới bị tính hạn ngạch
+    nguyên tử (>= 30 lần sai/60s trên mỗi (scope, IP) -> HTTP 429)."""
+    ok = bool(expected) and hmac.compare_digest((provided or "").encode("utf-8"), expected.encode("utf-8"))
+    if ok:
+        return
+
+    key_id = (scope, _client_ip(request))
+    with _AUTH_FAIL_LOCK:
+        now_m = time.monotonic()
+        cutoff = now_m - _AUTH_FAIL_WINDOW_S
+        cur = _AUTH_FAIL_BUCKETS.get(key_id)
+        if cur is not None:
+            while cur and cur[0] <= cutoff:
+                cur.popleft()
+            if len(cur) >= _AUTH_FAIL_LIMIT:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Quá nhiều lần xác thực sai, vui lòng đợi 60 giây",
+                    headers={"X-Auth-Throttle": "1"},
+                )
+            cur.append(now_m)
+            _AUTH_FAIL_BUCKETS.move_to_end(key_id)
+            raise HTTPException(status_code=401, detail=detail_401)
+
+        # OrderedDict giữ thứ tự tăng dần theo mốc lỗi mới nhất cur[-1]: chỉ cần thu hồi từ đầu hàng đợi trong O(1) mỗi mục hết hạn
+        while len(_AUTH_FAIL_BUCKETS) >= _AUTH_FAIL_MAX_BUCKETS:
+            oldest_key, oldest_dq = next(iter(_AUTH_FAIL_BUCKETS.items()))
+            if not oldest_dq or oldest_dq[-1] <= cutoff:
+                _AUTH_FAIL_BUCKETS.popitem(last=False)
+            else:
+                break
+
+        if len(_AUTH_FAIL_BUCKETS) < _AUTH_FAIL_MAX_BUCKETS:
+            _AUTH_FAIL_BUCKETS[key_id] = deque([now_m])
+            raise HTTPException(status_code=401, detail=detail_401)
+
+        # Tất cả 2.048 bucket đang còn hạn: kiểm tra & cập nhật hạn ngạch tràn trong O(1), không quét bảng
+        while _AUTH_OVERFLOW_FAILS and _AUTH_OVERFLOW_FAILS[0] <= cutoff:
+            _AUTH_OVERFLOW_FAILS.popleft()
+        if len(_AUTH_OVERFLOW_FAILS) >= _AUTH_FAIL_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Quá nhiều lần xác thực sai, vui lòng đợi 60 giây",
+                headers={"X-Auth-Throttle": "1"},
+            )
+        _AUTH_OVERFLOW_FAILS.append(now_m)
+        raise HTTPException(status_code=401, detail=detail_401)
+
+
+def require_admin(request: Request, x_admin_key: str = Header(default="")):
+    _verify_key_with_guard("admin", x_admin_key, ADMIN_KEY, "Sai hoặc thiếu ADMIN KEY", request)
+
+
+def require_device(request: Request, x_api_key: str = Header(default="")):
+    _verify_key_with_guard("device", x_api_key, DEVICE_KEY, "Sai hoặc thiếu DEVICE API KEY", request)
 
 
 class _TimedConnection(PgConnection):
@@ -357,6 +461,7 @@ class GateEventRequest(BaseModel):
     uid_rfid: str
     direction: str  # 'IN' hoặc 'OUT'
     plate_read: Optional[str] = None
+    plate_clahe_only: bool = False          # True khi biển số chỉ đọc được nhờ nhánh thử lại LAB-CLAHE (lượt thô không hợp lệ)
     face_embedding: Optional[List[float]] = None
     lane_mode: Optional[str] = None         # 'auto' | 'fixed' (mặc định None -> tương thích ngược 'auto')
     occurred_at: Optional[float] = None     # epoch giây lúc quẹt thẻ tại biên (dùng khi gửi bù offline)
@@ -405,6 +510,8 @@ class EdgeHeartbeatRequest(BaseModel):
     mttr_s: Optional[float] = None
     availability_pct: Optional[float] = None
     service_availability_pct: Optional[float] = None
+    cpu_temp_c: Optional[float] = None
+    cpu_freq_mhz: Optional[float] = None
     stage_ms: Optional[StageMetricsModel] = None
     audit_alerts: Optional[List[EdgeAuditAlertModel]] = None
 
@@ -449,6 +556,8 @@ def _read_edge_telemetry_rows(cur) -> list:
             "camera_mat_ok": detail.get("camera_mat_ok"),
             "rfid_ok": detail.get("rfid_ok"),
             "barrier_ok": detail.get("barrier_ok"),
+            "cpu_temp_c": detail.get("cpu_temp_c"),
+            "cpu_freq_mhz": detail.get("cpu_freq_mhz"),
             "stage_ms": detail.get("stage_ms") or {},
             "audit_alerts": detail.get("audit_alerts") or [],
         })
@@ -1098,15 +1207,31 @@ def receive_edge_heartbeat(hb: EdgeHeartbeatRequest):
         if eid or note:
             alerts_clean.append({"event_id": eid, "note": note})
 
+    def _in_range_float(x: Optional[float], lo: float, hi: float) -> Optional[float]:
+        if x is None:
+            return None
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        return v if (math.isfinite(v) and lo <= v <= hi) else None
+
+    cpu_temp = _in_range_float(hb.cpu_temp_c, -20.0, 130.0)
+    cpu_freq = _in_range_float(hb.cpu_freq_mhz, 100.0, 5000.0)
     detail = {
         "camera_bien_ok": hb.camera_bien_ok,
         "camera_mat_ok": hb.camera_mat_ok,
         "rfid_ok": hb.rfid_ok,
         "barrier_ok": hb.barrier_ok,
+        "cpu_temp_c": round(cpu_temp, 1) if cpu_temp is not None else None,
+        "cpu_freq_mhz": int(round(cpu_freq)) if cpu_freq is not None else None,
         "stage_ms": stage_clean,
         "audit_alerts": alerts_clean,
     }
-    detail_str = json.dumps(detail, ensure_ascii=False)[:8192]
+    detail_str = json.dumps(detail, ensure_ascii=False)
+    while len(detail_str) > 8192 and detail["audit_alerts"]:
+        detail["audit_alerts"].pop()
+        detail_str = json.dumps(detail, ensure_ascii=False)
     ts = time.time()
 
     for attempt in range(2):
@@ -1281,6 +1406,7 @@ def _evaluate_gate_decision(
     is_inside: bool = False,
     has_vehicle: bool = True,
     strict_anti_passback: bool = False,
+    clahe_only: bool = False,
 ) -> tuple[str, bool, str, float, float, bool]:
     """Bảng quyết định xác thực đa tầng (RFID + Biển số 3 trạng thái + Khuôn mặt dự phòng + Anti-Passback).
     Trả về: (result, open_barrier, reason, sim_bs, sim_km, face_used)."""
@@ -1298,9 +1424,11 @@ def _evaluate_gate_decision(
     if plate_match:
         return ("ALLOWED", True, "Biển số khớp hoàn toàn", sim_bs, 0.0, False)
 
-    # P0-01: Ở chiều RA, nếu camera đọc rõ một biển số Việt Nam hợp lệ nhưng khác hẳn biển đăng ký (< 55%),
-    # đây là xe khác (nguy cơ tráo xe bằng thẻ + mặt của chủ thẻ) -> từ chối cứng, không cho FaceID ghi đè.
-    if direction == "OUT" and reg_plate and read_plate and _is_valid_vn_plate(read_plate) and sim_bs < PLATE_CONFLICT_PCT:
+    # P0-01: Ở chiều RA, nếu camera đọc RÕ TRỰC TIẾP trên khung thô (not clahe_only) một biển số Việt Nam hợp lệ
+    # nhưng khác hẳn biển đăng ký (< 55%), đây là xe khác -> từ chối cứng, không cho FaceID ghi đè.
+    # Nếu biển chỉ suy ra từ nhánh thử lại LAB-CLAHE khi khung thô không hợp lệ, vẫn xét tiếp FaceID để bảo toàn kịch bản che/nhòe biển.
+    if (direction == "OUT" and not clahe_only and reg_plate and read_plate
+            and _is_valid_vn_plate(read_plate) and sim_bs < PLATE_CONFLICT_PCT):
         return (
             "DENIED",
             False,
@@ -1469,6 +1597,7 @@ def process_gate_event(event: GateEventRequest):
                         is_inside=bool(row["is_inside"]),
                         has_vehicle=row["vehicle_id"] is not None,
                         strict_anti_passback=strict_apb,
+                        clahe_only=bool(event.plate_clahe_only),
                     )
 
                     local_res = (event.local_result or "").strip().upper()

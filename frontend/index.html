@@ -398,14 +398,28 @@
             })();
             return _askingKey;
         }
+        let _authResetting = null;
         async function apiFetch(url, opts = {}) {
             const adminKey = await ensureAdminKey();
             opts.headers = Object.assign({}, opts.headers, { "X-Admin-Key": adminKey });
             const res = await fetch(url, opts);
-            if (res.status === 401) {
+            const isAuthThrottle = res.status === 429 && res.headers.get("X-Auth-Throttle") === "1";
+            if (res.status === 401 || isAuthThrottle) {
                 sessionStorage.removeItem("ADMIN_KEY");
-                await Swal.fire({ icon: 'error', title: 'Sai ADMIN KEY', text: 'Khóa quản trị không hợp lệ. Vui lòng nhập lại.', confirmButtonColor: '#3b82f6' });
-                location.reload();
+                if (!_authResetting) {
+                    _authResetting = Swal.fire({
+                        icon: isAuthThrottle ? 'warning' : 'error',
+                        title: isAuthThrottle ? 'Tạm giới hạn khóa sai' : 'Sai ADMIN KEY',
+                        text: isAuthThrottle
+                            ? 'Đã gửi khóa không hợp lệ quá số lần cho phép. Vui lòng nhập đúng ADMIN KEY hợp lệ để đăng nhập ngay.'
+                            : 'Khóa quản trị không hợp lệ. Vui lòng nhập lại.',
+                        confirmButtonColor: '#3b82f6'
+                    }).then(() => {
+                        _authResetting = null;
+                        location.reload();
+                    });
+                }
+                await _authResetting;
                 throw new Error("Unauthorized");
             }
             return res;
@@ -469,6 +483,21 @@
                     ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${label}: Tốt</span>`
                     : `<span class="badge bg-danger">${label}: Lỗi</span>`;
 
+                const hasTemp = g.cpu_temp_c !== null && g.cpu_temp_c !== undefined && Number.isFinite(Number(g.cpu_temp_c));
+                const tempVal = hasTemp ? Number(g.cpu_temp_c) : null;
+                const hasFreq = g.cpu_freq_mhz !== null && g.cpu_freq_mhz !== undefined && Number.isFinite(Number(g.cpu_freq_mhz));
+                const socCls = hasTemp && tempVal >= 80
+                    ? 'bg-danger'
+                    : hasTemp && tempVal >= 70
+                    ? 'bg-warning text-dark'
+                    : 'bg-light text-secondary border';
+                const socParts = [];
+                if (hasTemp) socParts.push(`${tempVal.toFixed(1)}°C`);
+                if (hasFreq) socParts.push(`${Math.round(Number(g.cpu_freq_mhz))} MHz`);
+                const socPill = socParts.length > 0
+                    ? `<span class="badge ${socCls}">SoC: ${socParts.join(' · ')}</span>`
+                    : '';
+
                 const av = g.availability_pct !== null && g.availability_pct !== undefined
                     ? Number(g.availability_pct).toFixed(4) + '%' : '—';
                 const sav = g.service_availability_pct !== null && g.service_availability_pct !== undefined
@@ -516,6 +545,7 @@
                                 ${hwPill('Cam Mặt', g.camera_mat_ok)}
                                 ${hwPill('RFID RC522', g.rfid_ok)}
                                 ${g.barrier_ok === false ? hwPill('Servo Barrier', false) : ''}
+                                ${socPill}
                             </div>
                             <small class="text-muted">Cập nhật ${fmtDuration(g.age_s)} trước</small>
                         </div>

@@ -222,6 +222,32 @@ def _db_hang_doi():
         c.close()
 
 
+def _doc_suc_khoe_soc():
+    """Đọc thụ động nhiệt độ SoC BCM2711 và xung nhịp ARM Cortex-A72 từ nhân Linux sysfs (< 0,05 ms, không gọi tiến trình phụ)."""
+    out = {"cpu_temp_c": None, "cpu_freq_mhz": None}
+    if os.name != "posix":
+        return out
+    try:
+        p_nhiet = "/sys/class/thermal/thermal_zone0/temp"
+        if os.path.exists(p_nhiet):
+            with open(p_nhiet, encoding="utf-8") as fp:
+                nhiet = round(int(fp.read().strip()) / 1000.0, 1)
+                if -20.0 <= nhiet <= 130.0:
+                    out["cpu_temp_c"] = nhiet
+    except Exception:                                   # noqa: BLE001
+        pass
+    try:
+        p_xung = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
+        if os.path.exists(p_xung):
+            with open(p_xung, encoding="utf-8") as fp:
+                xung = int(round(int(fp.read().strip()) / 1000.0))
+                if 100 <= xung <= 5000:
+                    out["cpu_freq_mhz"] = xung
+    except Exception:                                   # noqa: BLE001
+        pass
+    return out
+
+
 def _tom_tat_tin_cay():
     """Tổng hợp nhanh MTTF, MTTR, Availability (%) từ phiên hiện tại trong ft_log.db
     và phân rã thời gian xử lý trung bình (% exe time) từ do_tre.csv để đẩy lên Web Admin."""
@@ -390,7 +416,8 @@ class KetNoiServer:
                 rp = self.session.get(self.url_ping_db, timeout=PING_TIMEOUT)
                 if rp.status_code == 200:
                     self._luc_ping_db_mono = time.monotonic()
-                elif rp.status_code not in (401, 404):
+                elif not (rp.status_code in (401, 404)
+                          or (rp.status_code == 429 and rp.headers.get("X-Auth-Throttle") == "1")):
                     ok, ly_do = False, f"ping-db HTTP {rp.status_code}"
         except Exception as e:                          # noqa: BLE001
             ok, ly_do = False, e.__class__.__name__
@@ -581,6 +608,7 @@ class KetNoiServer:
             suy_giam = (cam_b is False) or (cam_m is False) or (rfid_ok is False) or (barrier_ok is False)
             che_do = che_do_ep or ("OFFLINE" if not self.online else ("DEGRADED" if suy_giam else "ONLINE"))
             tc = _tom_tat_tin_cay()
+            soc = _doc_suc_khoe_soc()
             payload = {
                 "gate_id": self.gate_id,
                 "online_mode": che_do,
@@ -595,6 +623,8 @@ class KetNoiServer:
                 "mttr_s": tc["mttr_s"],
                 "availability_pct": tc["availability_pct"],
                 "service_availability_pct": tc["service_availability_pct"],
+                "cpu_temp_c": soc["cpu_temp_c"],
+                "cpu_freq_mhz": soc["cpu_freq_mhz"],
                 "stage_ms": tc["stage_ms"],
                 "audit_alerts": self._canh_bao_hau_kiem(),
             }

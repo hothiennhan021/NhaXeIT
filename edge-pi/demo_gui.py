@@ -16,11 +16,14 @@ Khung hình xem trước TẠM DỪNG trong lúc xử lý 1 lượt, để khôn
 (thời gian đo vẫn so sánh được với demo.py).
 """
 import argparse
+import atexit
 import contextlib
 import io
 import queue
 import sys
+import tempfile
 import threading
+import time
 import tkinter as tk
 
 import cv2
@@ -45,6 +48,11 @@ class App:
     def __init__(self, root, cam):
         self.root, self.cam = root, cam
         self.d, self.ban, self.dang_dong = None, True, False
+        self._khoa_xem = threading.Lock()
+        self._khoa_cam_worker = threading.Lock()
+        self._dang_lay_khung = False
+        self._ket_qua_xem = None
+        self._phien_lenh = 0
         self.q = queue.Queue()
         self.ra = GhiRaHaiNoi(self.q)
 
@@ -89,6 +97,8 @@ class App:
         self.ban = False
 
     def xu_ly(self, ham, the):
+        with self._khoa_cam_worker:
+            pass
         with contextlib.redirect_stdout(self.ra):
             try:
                 ham(the)
@@ -99,6 +109,8 @@ class App:
     def thu_bien(self, bien_dung):
         """Đọc biển trên khung hiện tại để căn chỉnh; không ghi nhật ký, không đổi bãi xe."""
         from nhan_dien_bien_so import sim_bs
+        with self._khoa_cam_worker:
+            pass
         with contextlib.redirect_stdout(self.ra):
             try:
                 kq = self.d.bs.chay(self.d.cam_bien.chup())
@@ -117,6 +129,8 @@ class App:
     def thu_mat(self, the):
         """So khuôn mặt trên khung hiện tại với vector mẫu của thẻ; không ghi nhật ký."""
         from khuon_mat import sim_km
+        with self._khoa_cam_worker:
+            pass
         with contextlib.redirect_stdout(self.ra):
             try:
                 v_mau = self.d.mau.get(the)
@@ -143,6 +157,30 @@ class App:
         self.o_log.see("end")
         self.o_log.configure(state="disabled")
 
+    def _bat_dau_lenh(self):
+        with self._khoa_xem:
+            self._phien_lenh += 1
+            self._ket_qua_xem = None
+        self.ban = True
+
+    def _lay_khung_nen(self, phien):
+        kq = None
+        try:
+            with self._khoa_cam_worker:
+                khung_goc = self.d.cam_bien.chup()
+                khung = cv2.resize(khung_goc, (RONG_XEM, CAO_XEM))
+                h, w = khung.shape[:2]
+                cv2.line(khung, (w // 2, 0), (w // 2, h), (80, 80, 80), 1)   # đường gióng giữa
+                ok, ppm = cv2.imencode(".ppm", khung)
+                kq = ("ok", (ppm.tobytes(), w, h)) if ok else ("skip", None)
+        except BaseException as e:                      # noqa: BLE001 – CameraNen.chup có thể ném SystemExit
+            kq = ("err", str(e))
+        finally:
+            with self._khoa_xem:
+                if kq is not None and phien == self._phien_lenh and not self.ban:
+                    self._ket_qua_xem = kq
+                self._dang_lay_khung = False
+
     def nhip(self):
         while not self.q.empty():
             s = self.q.get()
@@ -152,20 +190,27 @@ class App:
             elif "TỪ CHỐI" in s:
                 self.trang_thai.configure(text=s.split("→")[-1].split("|")[0].strip(), fg="#ff5f5f")
         if self.d is not None and not self.ban and not self.dang_dong:
-            khung = cv2.resize(self.d.cam_bien.chup(), (RONG_XEM, CAO_XEM))
-            h, w = khung.shape[:2]
-            cv2.line(khung, (w // 2, 0), (w // 2, h), (80, 80, 80), 1)   # đường gióng giữa
-            ok, ppm = cv2.imencode(".ppm", khung)
-            if ok:
-                self.anh = tk.PhotoImage(data=ppm.tobytes(), format="PPM")
-                self.o_cam.configure(image=self.anh, width=w, height=h)
-            chu = self.trang_thai.cget("text")
-            if chu.startswith("Đang"):
-                self.trang_thai.configure(text="Sẵn sàng – nhập lệnh", fg="#f0c674")
-            elif chu.startswith("ĐANG XỬ LÝ"):                  # lượt vừa rồi lỗi, không có kết quả
-                self.trang_thai.configure(text="Lỗi – xem ô lệnh bên dưới", fg="#ff5f5f")
-            elif chu.startswith("ĐANG THỬ"):                    # lệnh thử xong: kết quả ở ô lệnh
-                self.trang_thai.configure(text="Thử xong – xem ô lệnh bên dưới", fg="#f0c674")
+            with self._khoa_xem:
+                kq_xem, self._ket_qua_xem = self._ket_qua_xem, None
+                if not self._dang_lay_khung:
+                    self._dang_lay_khung = True
+                    phien = self._phien_lenh
+                    threading.Thread(target=self._lay_khung_nen, args=(phien,), daemon=True).start()
+            if kq_xem is not None:
+                loai, du_lieu = kq_xem
+                if loai == "err":
+                    self.trang_thai.configure(text=f"Đang chờ camera phục hồi ({du_lieu})...", fg="#ff5f5f")
+                elif loai == "ok":
+                    ppm_bytes, w, h = du_lieu
+                    self.anh = tk.PhotoImage(data=ppm_bytes, format="PPM")
+                    self.o_cam.configure(image=self.anh, width=w, height=h)
+                    chu = self.trang_thai.cget("text")
+                    if chu.startswith("Đang"):
+                        self.trang_thai.configure(text="Sẵn sàng – nhập lệnh", fg="#f0c674")
+                    elif chu.startswith("ĐANG XỬ LÝ"):
+                        self.trang_thai.configure(text="Lỗi – xem ô lệnh bên dưới", fg="#ff5f5f")
+                    elif chu.startswith("ĐANG THỬ"):
+                        self.trang_thai.configure(text="Thử xong – xem ô lệnh bên dưới", fg="#f0c674")
         if not self.dang_dong:
             self.root.after(NHIP_MS, self.nhip)
 
@@ -187,17 +232,17 @@ class App:
                 self.ghi(f"  {the}: {l['bien_so'] or '(không lưu biển)'} vào lúc {l['gio_vao']}\n")
             return
         if lenh == "T" and len(p) <= 2:
-            self.ban = True
+            self._bat_dau_lenh()
             self.trang_thai.configure(text="ĐANG THỬ ĐỌC BIỂN...", fg="#f0c674")
             threading.Thread(target=self.thu_bien, args=(p[1] if len(p) == 2 else None,), daemon=True).start()
             return
         if lenh == "M" and len(p) == 2:
-            self.ban = True
+            self._bat_dau_lenh()
             self.trang_thai.configure(text="ĐANG THỬ SO MẶT...", fg="#f0c674")
             threading.Thread(target=self.thu_mat, args=(p[1],), daemon=True).start()
             return
         if lenh in ("V", "R") and len(p) == 2:
-            self.ban = True                                   # tạm dừng xem trước
+            self._bat_dau_lenh()                                  # tạm dừng xem trước & hủy khung tồn đọng
             self.trang_thai.configure(text=f"ĐANG XỬ LÝ {lenh} {p[1]}...", fg="#f0c674")
             ham = self.d.xe_vao if lenh == "V" else self.d.xe_ra
             threading.Thread(target=self.xu_ly, args=(ham, p[1]), daemon=True).start()
@@ -226,6 +271,17 @@ class AppThuAnh:
         self.os, self.root, self.the, self.ra, self.so = os, root, the, ra, so
         self.ds_th = TINH_HUONG
         self.ti, self.i, self.da_chup, self.xong = 0, 1, {}, False
+        self._loi_xem = False
+        self._khoa_xem = threading.Lock()
+        self._khoa_cam_worker = threading.Lock()
+        self._dang_lay_khung = False
+        self._dang_chup_tinh = False
+        self._luong_chup = None
+        self._han_dong_mono = None
+        self._tep_tam_dang_mo = set()
+        self._ket_qua_xem = None
+        self._ket_qua_chup = None
+        atexit.register(self._don_tat_ca_tep_tam)
         root.title("Thu bộ ảnh – Nhà xe IT")
         root.configure(bg="#1e1e1e")
         self.tieu_de = tk.Label(root, fg="#f0c674", bg="#1e1e1e", font=("DejaVu Sans", 15, "bold"),
@@ -263,43 +319,183 @@ class AppThuAnh:
         self.tieu_de.configure(text=f"[{self.ti + 1}/{len(self.ds_th)}] {ten}: {huong_dan}")
         self.dem.configure(text=f"Ảnh {self.i}/{self.so} – đứng đúng tư thế rồi bấm Enter")
         if trang_thai:
-            self.trang_thai.configure(text=trang_thai)
+            self.trang_thai.configure(text=trang_thai, fg="#87afff")
+
+    def _lay_khung_nen(self):
+        kq = None
+        try:
+            with self._khoa_cam_worker:
+                if not self._dang_chup_tinh and not self.xong:
+                    khung_goc = self.cam.chup()
+                    khung = cv2.resize(khung_goc, (RONG_XEM, CAO_XEM))
+                    h, w = khung.shape[:2]
+                    cv2.line(khung, (w // 2, 0), (w // 2, h), (80, 80, 80), 1)
+                    ok, ppm = cv2.imencode(".ppm", khung)
+                    kq = ("ok", (ppm.tobytes(), w, h)) if ok else ("skip", None)
+        except BaseException as e:                      # noqa: BLE001 – CameraNen.chup có thể ném SystemExit
+            kq = ("err", str(e))
+        finally:
+            with self._khoa_xem:
+                if kq is not None and not self._dang_chup_tinh:
+                    self._ket_qua_xem = kq
+                self._dang_lay_khung = False
+
+    def _xoa_tep_tam(self, duong):
+        if not duong:
+            return
+        try:
+            self.os.remove(duong)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        with self._khoa_xem:
+            self._tep_tam_dang_mo.discard(duong)
+
+    def _don_tat_ca_tep_tam(self):
+        with self._khoa_xem:
+            ds_xoa = list(self._tep_tam_dang_mo)
+        for duong in ds_xoa:
+            self._xoa_tep_tam(duong)
+
+    def _chup_tinh_nen(self, ten, idx_anh):
+        time.sleep(0.3)                                 # tránh ảnh rung lúc vừa bấm phím (chạy ngoài luồng Tk)
+        if self.xong:
+            with self._khoa_xem:
+                self._dang_chup_tinh = False
+            return
+        duong_tam = None
+        try:
+            with self._khoa_cam_worker:
+                if self.xong:
+                    with self._khoa_xem:
+                        self._dang_chup_tinh = False
+                    return
+                anh_moi = self.cam.chup()
+            if self.xong:
+                with self._khoa_xem:
+                    self._dang_chup_tinh = False
+                return
+        except BaseException as e:                      # noqa: BLE001 – CameraNen.chup có thể ném SystemExit
+            with self._khoa_xem:
+                if self.xong:
+                    self._dang_chup_tinh = False
+                else:
+                    self._ket_qua_chup = ("err_cam", str(e))
+            return
+
+        ten_file = f"{ten}/{idx_anh:02d}.jpg"
+        try:
+            thu_muc_ten = self.os.path.join(self.ra, ten)
+            self.os.makedirs(thu_muc_ten, exist_ok=True)
+            duong_chinh = self.os.path.join(self.ra, ten_file)
+            ok_enc, buf = cv2.imencode(".jpg", anh_moi)
+            if not ok_enc:
+                kq_chup = ("err_io", ten_file)
+            else:
+                # Tạo tệp .part độc quyền bằng mkstemp (O_CREAT|O_EXCL): không bao giờ cắt cụt tệp có sẵn,
+                # không trùng đuôi .jpg/.jpeg/.png và chỉ xóa đúng tệp do chính lượt chụp này tạo ra.
+                fd, duong_tam = tempfile.mkstemp(prefix=f".{idx_anh:02d}_", suffix=".part", dir=thu_muc_ten)
+                with self._khoa_xem:
+                    self._tep_tam_dang_mo.add(duong_tam)
+                try:
+                    with self.os.fdopen(fd, "wb") as fp:
+                        fp.write(buf.tobytes())
+                except Exception:
+                    self._xoa_tep_tam(duong_tam)
+                    duong_tam = None
+                    raise
+                kq_chup = ("ok", (ten, ten_file, duong_tam, duong_chinh))
+        except Exception as e:                          # noqa: BLE001
+            self._xoa_tep_tam(duong_tam)
+            kq_chup = ("err_io", f"{ten_file} ({e})")
+        can_xoa_huy = None
+        with self._khoa_xem:
+            if self.xong:
+                if kq_chup[0] == "ok":
+                    can_xoa_huy = kq_chup[1][2]
+                self._dang_chup_tinh = False
+            else:
+                # Giữ _dang_chup_tinh = True cho tới khi luồng Tk (nhip) commit tệp tạm sang tệp chính và tăng self.i
+                self._ket_qua_chup = kq_chup
+        if can_xoa_huy:
+            self._xoa_tep_tam(can_xoa_huy)
 
     def nhip(self):
         if self.xong:
             return
-        khung = cv2.resize(self.cam.chup(), (RONG_XEM, CAO_XEM))
-        h, w = khung.shape[:2]
-        cv2.line(khung, (w // 2, 0), (w // 2, h), (80, 80, 80), 1)
-        ok, ppm = cv2.imencode(".ppm", khung)
-        if ok:
-            self.anh = tk.PhotoImage(data=ppm.tobytes(), format="PPM")
-            self.o_cam.configure(image=self.anh, width=w, height=h)
-        self.root.after(NHIP_MS, self.nhip)
+        with self._khoa_xem:
+            kq_chup, self._ket_qua_chup = self._ket_qua_chup, None
+            if kq_chup is not None:
+                self._dang_chup_tinh = False
+            kq_xem, self._ket_qua_xem = self._ket_qua_xem, None
+            if not self._dang_lay_khung and not self._dang_chup_tinh:
+                self._dang_lay_khung = True
+                threading.Thread(target=self._lay_khung_nen, daemon=True).start()
+        if kq_chup is not None:
+            loai_c, dl_c = kq_chup
+            if loai_c == "err_cam":
+                self._loi_xem = True
+                self.trang_thai.configure(text=f"Không chụp được ({dl_c}) – kiểm tra dây camera", fg="#ff5f5f")
+            elif loai_c == "err_io":
+                self.trang_thai.configure(text=f"Không ghi được {dl_c} – kiểm tra dung lượng đĩa", fg="#ff5f5f")
+            elif loai_c == "ok":
+                ten_c, ten_file_c, duong_tam_c, duong_chinh_c = dl_c
+                try:
+                    self.os.replace(duong_tam_c, duong_chinh_c)
+                    with self._khoa_xem:
+                        self._tep_tam_dang_mo.discard(duong_tam_c)
+                except OSError:
+                    threading.Thread(target=self._xoa_tep_tam, args=(duong_tam_c,), daemon=True).start()
+                    self.trang_thai.configure(text=f"Không lưu được {ten_file_c} – kiểm tra quyền ghi", fg="#ff5f5f")
+                else:
+                    ds = self.da_chup.setdefault(ten_c, [])
+                    if ten_file_c not in ds:
+                        ds.append(ten_file_c)
+                    msg = f"Đã chụp {ten_file_c}"
+                    print(msg)
+                    if self.i < self.so:
+                        self.i += 1
+                        self.cap_nhat_chu(msg)
+                    else:
+                        self.sang_tinh_huong_sau(msg + " – xong tình huống này")
+                        if self.xong:
+                            return
+        if kq_xem is not None and kq_chup is None:
+            loai, du_lieu = kq_xem
+            if loai == "err":
+                self._loi_xem = True
+                self.trang_thai.configure(text=f"Lỗi đọc camera: {du_lieu}", fg="#ff5f5f")
+            elif loai == "ok":
+                if self._loi_xem:
+                    self._loi_xem = False
+                    self.trang_thai.configure(text="Camera đã hoạt động lại – sẵn sàng chụp", fg="#87afff")
+                ppm_bytes, w, h = du_lieu
+                self.anh = tk.PhotoImage(data=ppm_bytes, format="PPM")
+                self.o_cam.configure(image=self.anh, width=w, height=h)
+        if not self.xong:
+            self.root.after(NHIP_MS, self.nhip)
 
     def chup(self):
         if self.xong:
             return
-        import time
-        time.sleep(0.3)                                 # tránh ảnh rung lúc vừa bấm phím
+        with self._khoa_xem:
+            if self._dang_chup_tinh:
+                return
+            self._dang_chup_tinh = True
+            self._ket_qua_xem = None
         ten = self.ds_th[self.ti][0]
-        self.os.makedirs(self.os.path.join(self.ra, ten), exist_ok=True)
-        ten_file = f"{ten}/{self.i:02d}.jpg"
-        cv2.imwrite(self.os.path.join(self.ra, ten_file), self.cam.chup())
-        ds = self.da_chup.setdefault(ten, [])
-        if ten_file not in ds:
-            ds.append(ten_file)
-        msg = f"Đã chụp {ten_file}"
-        print(msg)
-        if self.i < self.so:
-            self.i += 1
-            self.cap_nhat_chu(msg)
-        else:
-            self.sang_tinh_huong_sau(msg + " – xong tình huống này")
+        self.trang_thai.configure(text=f"Đang chụp {ten}/{self.i:02d}.jpg...", fg="#f0c674")
+        t_chup = threading.Thread(target=self._chup_tinh_nen, args=(ten, self.i), daemon=True)
+        self._luong_chup = t_chup
+        t_chup.start()
 
     def chup_lai(self):
         if self.xong:
             return
+        with self._khoa_xem:
+            if self._dang_chup_tinh:
+                return
         ten = self.ds_th[self.ti][0]
         if self.i > 1:
             self.i -= 1
@@ -312,6 +508,9 @@ class AppThuAnh:
     def bo_qua(self):
         if self.xong:
             return
+        with self._khoa_xem:
+            if self._dang_chup_tinh:
+                return
         ten = self.ds_th[self.ti][0]
         print(f"Bỏ qua {ten}")
         self.sang_tinh_huong_sau(f"Đã bỏ qua {ten}")
@@ -325,8 +524,13 @@ class AppThuAnh:
 
     def ket_thuc(self):
         from demo import tao_kich_ban
-        self.xong = True
-        self.cam.dong()
+        with self._khoa_xem:
+            self.xong = True
+            ton_dong, self._ket_qua_chup = self._ket_qua_chup, None
+            self._dang_chup_tinh = False
+        if ton_dong is not None and ton_dong[0] == "ok":
+            threading.Thread(target=self._xoa_tep_tam, args=(ton_dong[1][2],), daemon=True).start()
+        threading.Thread(target=self.cam.dong, daemon=True).start()
         if "ro" not in self.da_chup:
             msg = "Chưa có ảnh 'ro' nên KHÔNG tạo được kịch bản. Chạy lại và chụp tình huống 'ro'."
             self.tieu_de.configure(text=msg, fg="#ff5f5f")
@@ -338,12 +542,23 @@ class AppThuAnh:
         print(msg)
         self.dem.configure(text="")
         self.trang_thai.configure(text="")
-        self.root.protocol("WM_DELETE_WINDOW", self.root.destroy)
-        self.root.bind("<Escape>", lambda e: self.root.destroy())
+        self.root.protocol("WM_DELETE_WINDOW", self._dong_cua_so)
+        self.root.bind("<Escape>", lambda e: self._dong_cua_so())
+
+    def _dong_cua_so(self):
+        # Giới hạn chờ tối đa 0,35 s và luôn đẩy tác vụ xóa tệp tạm sang luồng nền để không bao giờ chặn luồng giao diện Tk.
+        if self._han_dong_mono is None:
+            self._han_dong_mono = time.monotonic() + 0.35
+        luong = self._luong_chup
+        if luong is not None and luong.is_alive() and time.monotonic() < self._han_dong_mono:
+            self.root.after(25, self._dong_cua_so)
+            return
+        threading.Thread(target=self._don_tat_ca_tep_tam, daemon=True).start()
+        self.root.destroy()
 
     def dung(self):
         if self.xong:
-            return self.root.destroy()
+            return self._dong_cua_so()
         print("Dừng thu ảnh.")
         self.ket_thuc()
 

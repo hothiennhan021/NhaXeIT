@@ -33,6 +33,7 @@ File JSON cũng có thể chọn trực tiếp ở mục "Vector khuôn mặt" t
     ADMIN_KEY=<giống ADMIN_KEY của backend>
 """
 import argparse
+from collections import OrderedDict
 import datetime as dt
 import json
 import math
@@ -220,16 +221,206 @@ def chup(ten, chi_so_camera=0, km=None):
 
 # ============================================================ TÍNH VECTOR
 def chuan_hoa(v):
-    return v / np.linalg.norm(v)
+    n = float(np.linalg.norm(v))
+    return (v / n) if n > 0 else v
+
+
+def _khoa_thu_tu_chuan(v, w_val):
+    return (tuple(np.round(v, 6).tolist()), round(float(w_val), 6), tuple(v.tolist()), float(w_val))
+
+
+def _sim_bo_mot_o_nd(ma_tran, w):
+    """Độ tương đồng cosin của từng mẫu i với trung bình trọng số của (N - 1) mẫu còn lại (bộ nhớ O(N·D), không tự tính chính nó)."""
+    n = len(ma_tran)
+    if n <= 1:
+        return np.ones(n, dtype=np.float32)
+    tong_w = ma_tran.T @ w
+    khac = tong_w[None, :] - w[:, None] * ma_tran
+    do_dai = np.linalg.norm(khac, axis=1)
+    tich = np.sum(ma_tran * khac, axis=1)
+    return np.where(do_dai > 1e-8, np.clip(tich / np.maximum(do_dai, 1e-8), -1.0, 1.0), -1.0)
+
+
+def _loc_loo_nhom_neo(ma_tran, w, chi_so_ung_vien, nguong=NGUONG):
+    """Áp bộ lọc đồng thuận leave-one-out bên trong lân cận của 1 mẫu neo, trả về danh sách chỉ số giữ lại."""
+    ds_idx = list(chi_so_ung_vien)
+    if len(ds_idx) <= 1:
+        return ds_idx
+    arr_sub = ma_tran[ds_idx]
+    w_sub = w[ds_idx]
+    sim_loo = _sim_bo_mot_o_nd(arr_sub, w_sub)
+    giu_idx = [idx for idx, sc in zip(ds_idx, sim_loo) if float(sc) >= float(nguong)]
+    if len(giu_idx) >= 3:
+        arr_g = ma_tran[giu_idx]
+        w_g = w[giu_idx]
+        sim_loo_2 = _sim_bo_mot_o_nd(arr_g, w_g)
+        if float(np.median(sim_loo_2)) >= 0.65:
+            giu_2 = [idx for idx, sc2 in zip(giu_idx, sim_loo_2) if float(sc2) >= 0.45]
+            if giu_2:
+                giu_idx = giu_2
+    return giu_idx
+
+
+def _chon_nhom_dong_thuan(ma_tran, w, nguong=NGUONG):
+    """Chọn nhóm danh tính đồng thuận tốt nhất trên toàn bộ N mẫu (1 lượt duy nhất theo khối 256 hàng, bộ nhớ O(N·D)):
+    dùng trực tiếp mặt nạ ngưỡng từ phép nhân khối (tránh sai lệch làm tròn float32 khi tính lại SGEMV) và chỉ lưu tối đa
+    64 số nguyên độ dài theo khóa bitmask nén `np.packbits` để bộ nhớ đệm luôn bị chặn O(N)."""
+    n = len(ma_tran)
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+    nguong_da_so = (n // 2) + 1
+    ng = float(nguong)
+    best_key = None
+    best_giu = []
+    cache_so_giu = OrderedDict()
+
+    for b0 in range(0, n, 256):
+        b1 = min(n, b0 + 256)
+        sims = ma_tran[b0:b1] @ ma_tran.T
+        khop = sims >= ng
+        so_luong = np.sum(khop, axis=1)
+        ho_tro_w = khop @ w
+        tong_cos = np.clip(sims, -1.0, 1.0) @ w
+        for r_i in range(b1 - b0):
+            cnt = int(so_luong[r_i])
+            if cnt < nguong_da_so:
+                continue
+            idx_thuc = b0 + r_i
+            hw = float(ho_tro_w[r_i])
+            tc = float(tong_cos[r_i])
+            if best_key is not None and (cnt, cnt, hw, tc, -idx_thuc) <= best_key:
+                continue
+            khoa_bit = np.packbits(khop[r_i]).tobytes()
+            so_giu = cache_so_giu.get(khoa_bit)
+            giu_idx = None
+            if so_giu is not None:
+                cache_so_giu.move_to_end(khoa_bit)
+            else:
+                nhom_tho = np.flatnonzero(khop[r_i]).tolist()
+                giu_idx = _loc_loo_nhom_neo(ma_tran, w, nhom_tho, ng)
+                so_giu = len(giu_idx)
+                if len(cache_so_giu) >= 64:
+                    cache_so_giu.popitem(last=False)
+                cache_so_giu[khoa_bit] = so_giu
+            khoa = (so_giu, cnt, hw, tc, -idx_thuc)
+            if best_key is None or khoa > best_key:
+                if giu_idx is None:
+                    nhom_tho = np.flatnonzero(khop[r_i]).tolist()
+                    giu_idx = _loc_loo_nhom_neo(ma_tran, w, nhom_tho, ng)
+                best_key = khoa
+                best_giu = giu_idx
+    return best_giu if len(best_giu) >= nguong_da_so else []
+
+
+def _gom_cum_da_dang_mat_cau(vecs, trong_so, k, da_loc=False):
+    """Chọn tối đa `k` vector đại diện phủ đều không gian tư thế/ánh sáng trên mặt cầu đơn vị S^511
+    (Spherical k-Center / Greedy Cosine Diversity + cập nhật tâm Voronoi có trọng số FIQA, bộ nhớ O(N·D)):
+      - Sắp xếp chuẩn hóa đầu vào trước mọi phép cộng/trung bình nên bất biến bit-exact theo thứ tự tải ảnh (kể cả k=1).
+      - Bắt buộc thuộc cùng một nhóm danh tính chiếm đa số tuyệt đối (> 50%) và toàn bộ mẫu giữ lại đều đóng góp vào tâm cụm."""
+    n_ban_dau = len(vecs)
+    ma_tran_goc = np.asarray([chuan_hoa(v) for v in vecs], dtype=np.float32)
+    w_goc = np.maximum(np.asarray(trong_so, dtype=np.float32), 1e-3)
+
+    # Chuẩn hóa thứ tự đầu vào TRƯỚC mọi phép quy giản float32 (kể cả k=1 và n<=k)
+    thu_tu = sorted(range(n_ban_dau), key=lambda idx: _khoa_thu_tu_chuan(ma_tran_goc[idx], w_goc[idx]))
+    ma_tran = ma_tran_goc[thu_tu]
+    w = w_goc[thu_tu]
+
+    if n_ban_dau == 1:
+        return [ma_tran[0]], [[thu_tu[0]]]
+
+    if not da_loc:
+        giu_local = _chon_nhom_dong_thuan(ma_tran, w, NGUONG)
+        if not giu_local:
+            raise ValueError("Dữ liệu ảnh chứa nhiều khuôn mặt khác nhau hoặc không đồng nhất danh tính")
+        if len(giu_local) < n_ban_dau:
+            ma_tran = ma_tran[giu_local]
+            w = w[giu_local]
+            thu_tu = [thu_tu[i] for i in giu_local]
+
+    n = len(ma_tran)
+    k = max(1, min(int(k), n))
+    if n == 1 or k == 1:
+        return [chuan_hoa(np.average(ma_tran, axis=0, weights=w))], [sorted(thu_tu)]
+
+    sim_khac_all = _sim_bo_mot_o_nd(ma_tran, w)
+    tong_w = ma_tran.T @ w
+
+    if n <= k:
+        # Lô ảnh nhỏ (2 <= n <= k): mẫu mờ/nhiễu (0,35 <= sim_khac < 0,55) được gộp vào mẫu sạch gần nhất
+        chinh_idx = [i for i in range(n) if sim_khac_all[i] >= 0.55]
+        if not chinh_idx or len(chinh_idx) == n:
+            return [ma_tran[i] for i in range(n)], [[thu_tu[i]] for i in range(n)]
+        nhom_nho = [[i] for i in chinh_idx]
+        tam_nho = ma_tran[chinh_idx].copy()
+        for i in range(n):
+            if sim_khac_all[i] < 0.55:
+                gan_nhat = int(np.argmax(tam_nho @ ma_tran[i]))
+                nhom_nho[gan_nhat].append(i)
+        ket_qua_nho, nhom_goc_nho = [], []
+        for ds_i in nhom_nho:
+            ket_qua_nho.append(chuan_hoa(np.average(ma_tran[ds_i], axis=0, weights=w[ds_i])))
+            nhom_goc_nho.append(sorted(thu_tu[idx] for idx in ds_i))
+        return ket_qua_nho, nhom_goc_nho
+
+    # Tâm 0 (Medoid): tính trong O(N·D) qua hằng đẳng thức (M @ M.T) @ w == M @ (M.T @ w)
+    diem_medoid = ma_tran @ tong_w
+    tam_idx = [int(np.argmax(diem_medoid))]
+    hat_giong_sach = (sim_khac_all >= 0.55) & (w >= float(np.median(w)) * 0.85)
+    khoang_cach_min = 1.0 - np.clip(ma_tran @ ma_tran[tam_idx[0]], -1.0, 1.0)
+
+    for _ in range(1, k):
+        ung_vien = khoang_cach_min.copy()
+        ung_vien[tam_idx] = -1.0
+        ung_vien_sach = np.where(hat_giong_sach, ung_vien, -1.0)
+        chon_mang = ung_vien_sach if float(np.max(ung_vien_sach)) > 1e-6 else ung_vien
+        tiep = int(np.argmax(chon_mang))
+        if chon_mang[tiep] <= 1e-6:
+            break
+        tam_idx.append(tiep)
+        khoang_cach_min = np.minimum(khoang_cach_min, 1.0 - np.clip(ma_tran @ ma_tran[tiep], -1.0, 1.0))
+
+    def _cap_nhat_voronoi(tam_khoi_tao, so_vong=2):
+        tam_hien = tam_khoi_tao.copy()
+        nhom_hien = [[] for _ in range(len(tam_hien))]
+        for _ in range(so_vong):
+            gan = np.argmax(ma_tran @ tam_hien.T, axis=1)
+            nhom_moi = [[] for _ in range(len(tam_hien))]
+            for idx_mau, idx_cum in enumerate(gan):
+                nhom_moi[int(idx_cum)].append(idx_mau)
+            for c_i, ds_i in enumerate(nhom_moi):
+                if ds_i:
+                    tam_hien[c_i] = chuan_hoa(np.average(ma_tran[ds_i], axis=0, weights=w[ds_i]))
+            nhom_hien = nhom_moi
+        return tam_hien, nhom_hien
+
+    tam, nhom = _cap_nhat_voronoi(ma_tran[tam_idx], so_vong=2)
+
+    # Áp dụng cho MỌI quy mô n > k: gộp các cụm đơn lẻ nhiễu (len == 1 và sim_khac < 0,55) vào các cụm chính
+    if len(tam) > 1:
+        giu_cum = [
+            c_i for c_i, ds_i in enumerate(nhom)
+            if len(ds_i) >= 2 or (len(ds_i) == 1 and sim_khac_all[ds_i[0]] >= 0.55)
+        ]
+        if 0 < len(giu_cum) < len(tam):
+            tam, nhom = _cap_nhat_voronoi(tam[giu_cum], so_vong=1)
+
+    ket_qua, nhom_hop_le = [], []
+    for c_i, ds_i in enumerate(nhom):
+        if ds_i:
+            ket_qua.append(tam[c_i])
+            nhom_hop_le.append(sorted(thu_tu[idx] for idx in ds_i))
+    return ket_qua, nhom_hop_le
 
 
 def tinh_vector(nguon, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None):
     """Tính tối đa `so_vector` vector đại diện từ ảnh của 1 người.
 
-    Ảnh xếp theo thứ tự phase nên chia thành các nhóm liên tiếp, mỗi nhóm lấy
-    trung bình rồi chuẩn hóa (giống vector_mau) -> mỗi vector đại diện cho một
-    điều kiện (thẳng/nghiêng/mũ/đèn yếu). Server lấy độ giống CAO NHẤT trong các
-    vector nên nhiều điều kiện giúp giảm từ chối nhầm.
+    Các ảnh hợp lệ được gom cụm theo độ đa dạng góc cosin trên mặt cầu đơn vị (Spherical k-Center +
+    trung bình có trọng số chất lượng FIQA), không phụ thuộc thứ tự tải ảnh. Server lấy độ giống CAO NHẤT
+    trong các vector đại diện (thẳng/nghiêng/mũ/đèn yếu) nên giúp giảm từ chối nhầm.
     Ảnh lệch hẳn so với vector trung bình (< NGUONG) bị loại vì có thể chụp nhầm người."""
     files = liet_ke_anh(nguon)
     if not files:
@@ -242,46 +433,75 @@ def tinh_vector(nguon, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None):
 
 def tinh_vector_tu_anh(ds_anh, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None, ghi=print):
     """Lõi của tinh_vector, dùng chung cho CLI và Web UI.
-    ds_anh: các cặp (tên ảnh, ảnh BGR hoặc None nếu đọc lỗi), theo thứ tự phase.
+    ds_anh: các cặp (tên ảnh, ảnh BGR hoặc None nếu đọc lỗi), thứ tự bất kỳ.
     ghi: hàm nhận 1 dòng thông báo. Lỗi dữ liệu -> ValueError."""
     km = km or NhanDienKhuonMat()
-    vecs, dung, tong = [], [], 0
+    vecs, dung, norms, tong = [], [], [], 0
+    co_lay_nguyen_tu = callable(getattr(km, "vector_va_chat_luong", None))
     for f, anh in ds_anh:
         tong += 1
         if anh is None:
             ghi(f"  ! Không đọc được ảnh: {f}")
             continue
-        v = km.vector(anh)
+        if co_lay_nguyen_tu:
+            v, cl_info = km.vector_va_chat_luong(anh)
+        else:
+            v = km.vector(anh)
+            cl_info = getattr(km, "chat_luong_cuoi", None) or {}
         if v is None:
             ghi(f"  ! Không thấy mặt: {f}")
             continue
+        norms.append(float((cl_info or {}).get("embedding_norm") or 18.0))
         vecs.append(np.asarray(v, dtype=np.float32))
         dung.append(f)
     if not tong:
         raise ValueError("Không có ảnh nào để tính vector")
     if not vecs:
         raise ValueError("Không thấy mặt trong ảnh nào")
+    tong_co_mat = len(vecs)
 
-    mau = chuan_hoa(np.mean(vecs, axis=0))
-    giu = [(f, v) for f, v in zip(dung, vecs) if sim_km(v, mau) >= NGUONG]
-    for f, v in zip(dung, vecs):
-        if sim_km(v, mau) < NGUONG:
-            ghi(f"  ! Loại ảnh lệch (Sim_KM với mẫu = {sim_km(v, mau):.3f}): {f}")
-    if len(giu) < max(1, len(vecs) // 2):
-        raise ValueError("Quá nhiều ảnh bị loại - có thể lẫn ảnh nhiều người, kiểm tra lại")
+    # Sắp xếp chuẩn hóa trước khi kiểm tra đồng thuận để bước lọc ảnh lệch bất biến tuyệt đối theo thứ tự
+    cap_chuan = sorted(
+        zip(dung, [chuan_hoa(v) for v in vecs], norms),
+        key=lambda item: _khoa_thu_tu_chuan(item[1], max(0.5, min(1.5, item[2] / 18.0))),
+    )
+    if len(cap_chuan) == 1:
+        giu = list(cap_chuan)
+    else:
+        arr_chuan = np.asarray([v for _, v, _ in cap_chuan], dtype=np.float32)
+        w_chuan = np.asarray([max(0.5, min(1.5, nm / 18.0)) for _, _, nm in cap_chuan], dtype=np.float32)
+        giu_idx = _chon_nhom_dong_thuan(arr_chuan, w_chuan, NGUONG)
+        if not giu_idx:
+            raise ValueError("Quá nhiều ảnh bị loại - có thể lẫn ảnh nhiều người, kiểm tra lại")
+        tap_giu = set(giu_idx)
+        mau_tam = chuan_hoa(np.average(arr_chuan[giu_idx], axis=0, weights=w_chuan[giu_idx]))
+        for idx_c, (f, v, _nm) in enumerate(cap_chuan):
+            if idx_c not in tap_giu:
+                ghi(f"  ! Loại ảnh lệch so với nhóm đồng thuận (Sim_KM = {sim_km(v, mau_tam):.3f}): {f}")
+        giu = [cap_chuan[idx_c] for idx_c in giu_idx]
 
-    vecs = [v for _, v in giu]
-    mau = chuan_hoa(np.mean(vecs, axis=0))
+    vecs = [v for _, v, _ in giu]
+    trong_so_q = [max(0.5, min(1.5, nm / 18.0)) for _, _, nm in giu]
     k = max(1, min(so_vector, SO_VECTOR_TOI_DA, len(vecs)))
-    nhom = np.array_split(np.arange(len(vecs)), k)
-    ket_qua = [chuan_hoa(np.mean([vecs[j] for j in g], axis=0)) for g in nhom]
+    ket_qua, nhom = _gom_cum_da_dang_mat_cau(vecs, trong_so_q, k, da_loc=True)
 
-    diem = [sim_km(v, mau) for v in vecs]
-    ghi(f"\nẢnh dùng được: {len(vecs)}/{tong}")
+    # Mọi chỉ số trong `nhom` đóng góp trực tiếp vào các cụm trả về và khớp chính xác với số ảnh báo cáo
+    chi_so_dong_gop = sorted({idx_m for g in nhom for idx_m in g})
+    nguong_da_so = (tong_co_mat // 2) + 1 if tong_co_mat >= 2 else 1
+    if len(chi_so_dong_gop) < nguong_da_so:
+        raise ValueError("Quá nhiều ảnh bị loại - có thể lẫn ảnh nhiều người, kiểm tra lại")
+    vecs_dg = [vecs[i] for i in chi_so_dong_gop]
+    w_dg = [trong_so_q[i] for i in chi_so_dong_gop]
+    mau = chuan_hoa(np.average(vecs_dg, axis=0, weights=w_dg))
+
+    diem = [sim_km(v, mau) for v in vecs_dg]
+    ghi(f"\nẢnh dùng được: {len(vecs_dg)}/{tong}")
     ghi(f"Sim_KM từng ảnh với vector trung bình: thấp nhất {min(diem):.3f}, trung bình {np.mean(diem):.3f}")
     for idx, (g, v) in enumerate(zip(nhom, ket_qua), 1):
-        ghi(f"  Vector {idx}: từ {len(g)} ảnh ({os.path.basename(giu[g[0]][0])}..{os.path.basename(giu[g[-1]][0])}),"
-            f" Sim_KM với mẫu {sim_km(v, mau):.3f}")
+        ds_ten = ", ".join(os.path.basename(giu[j][0]) for j in g[:4])
+        if len(g) > 4:
+            ds_ten += f", +{len(g) - 4} ảnh"
+        ghi(f"  Vector {idx}: gộp {len(g)} ảnh ({ds_ten}), Sim_KM với mẫu {sim_km(v, mau):.3f}")
 
     return {
         "model": GOI_MO_HINH,
@@ -289,10 +509,10 @@ def tinh_vector_tu_anh(ds_anh, so_vector=SO_VECTOR_TOI_DA, km=None, ten=None, gh
         "dim": int(ket_qua[0].shape[0]),
         "threshold": NGUONG,
         "nguoi": ten,
-        "so_anh_dung": len(vecs),
+        "so_anh_dung": len(vecs_dg),
         "tong_anh": tong,
         "tao_luc": dt.datetime.now().isoformat(timespec="seconds"),
-        "face_embeddings": [[round(float(x), 7) for x in v] for v in ket_qua],
+        "face_embeddings": [[round(float(x), 8) for x in v] for v in ket_qua],
     }
 
 

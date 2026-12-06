@@ -84,4 +84,8 @@ SO_ANH_RAM_TOI_DA = 120        # giới hạn vòng đệm trên /dev/shm (~15�
 FILE_EDGE_CACHE = "edge_cache_server.json"
 DONG_BO_CACHE_GIAY = 60
 
+# 7. Tối ưu ngầm thị giác & sinh trắc học (100% không đổi luồng vận hành, 0 ms tăng thêm ở điều kiện chuẩn)
+BAT_CLAHE_BIEN_TOI = True      # tự động cứu biển số tối/ngược sáng bằng LAB-CLAHE khi lượt đọc đầu thất bại
+BAT_CLAHE_MAT_TOI = True       # tự động tăng sáng nhẹ vùng mặt khi khung hình tối đặc không phát hiện được mặt
+
 

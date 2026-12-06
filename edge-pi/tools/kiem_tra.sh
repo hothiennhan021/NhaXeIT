@@ -11,13 +11,33 @@ echo "== Môi trường"
 [ -x "$PY" ] && dat "nhaxe_env" || loi "không thấy ~/nhaxe_env"
 $PY -c "import mfrc522, requests, gpiozero, spidev, cv2, tkinter" 2>/dev/null && dat "thư viện Python" || loi "thiếu thư viện: bash setup.sh"
 [ -d models/bien_so_yolo26n_ncnn_model ] && [ -d models/ky_tu_yolov10n_ncnn_model ] && dat "models/" || loi "thiếu models/ (bash setup.sh)"
-[ -f cu_dan.json ] && dat "cu_dan.json: $($PY -c "import json;print(', '.join(f'{k} {v[\"ten\"]}'+(' [KHOÁ]' if v.get('khoa') else '') for k,v in json.load(open('cu_dan.json')).items()))")" || loi "thiếu cu_dan.json"
-[ -f the_rfid.json ] && dat "the_rfid.json: $($PY -c "import json;print(', '.join(f'{u}→{m}' for u,m in json.load(open('the_rfid.json')).items()))")" || printf "  \e[33mCHƯA\e[0m chưa gán thẻ – bình thường nếu chưa làm bước H4 (python tools/thu_rfid.py --gan 002)\n"
+if [ -f cu_dan.json ]; then
+  OUT_CD=$($PY -c "import json,sys;f=open('cu_dan.json',encoding='utf-8');d=json.load(f);f.close();ok=isinstance(d,dict) and all(isinstance(k,str) and isinstance(v,dict) and isinstance(v.get('ten'),str) for k,v in d.items());print(', '.join(f'{k} {v[\"ten\"]}'+(' [KHOÁ]' if v.get('khoa') else '') for k,v in d.items())) if ok else sys.exit(1)" 2>/dev/null) \
+    && dat "cu_dan.json: $OUT_CD" || loi "cu_dan.json bị hỏng hoặc sai cấu trúc JSON"
+else
+  loi "thiếu cu_dan.json"
+fi
+if [ -f the_rfid.json ]; then
+  OUT_RF=$($PY -c "import json,sys;f=open('the_rfid.json',encoding='utf-8');d=json.load(f);f.close();ok=isinstance(d,dict) and all(isinstance(u,str) and isinstance(m,str) for u,m in d.items());print(', '.join(f'{u}→{m}' for u,m in d.items())) if ok else sys.exit(1)" 2>/dev/null) \
+    && dat "the_rfid.json: $OUT_RF" || loi "the_rfid.json bị hỏng hoặc sai cấu trúc JSON"
+else
+  printf "  \e[33mCHƯA\e[0m chưa gán thẻ – bình thường nếu chưa làm bước H4 (python tools/thu_rfid.py --gan 002)\n"
+fi
 
 echo "== Phần cứng"
 [ -e /dev/spidev0.0 ] && dat "SPI bật (/dev/spidev0.0)" || loi "SPI chưa bật: sudo raspi-config nonint do_spi 0 && sudo reboot"
-T=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)
-[ "$T" = "0x0" ] && dat "nguồn ổn (throttled=0x0)" || loi "throttled=$T → nguồn yếu/thiếu áp"
+RAW_T=$(vcgencmd get_throttled 2>/dev/null)
+RC_T=$?
+T=$(printf '%s' "$RAW_T" | cut -d= -f2 | tr -d '[:space:]')
+if [ $RC_T -ne 0 ] || ! [[ "$T" =~ ^0x[0-9a-fA-F]+$ ]]; then
+  loi "không đọc được trạng thái nguồn qua vcgencmd (kết quả='${RAW_T:-trống}')"
+elif [ "$T" = "0x0" ]; then
+  dat "nguồn ổn (throttled=0x0)"
+elif [ $(( T & 0xF )) -ne 0 ]; then
+  loi "throttled=$T → ĐANG sụt áp / hạ xung trực tiếp (kiểm tra nguồn 5V ≥ 3A)"
+else
+  dat "nguồn hiện tại ổn (throttled=$T – chỉ ghi nhận sụt áp thoáng qua lúc khởi động)"
+fi
 echo "       nhiệt độ: $(vcgencmd measure_temp 2>/dev/null | cut -d= -f2)"
 CAMS=$($PY - <<'PY'
 import cv2, config as cf

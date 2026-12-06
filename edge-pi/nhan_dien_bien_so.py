@@ -213,6 +213,14 @@ def levenshtein(a, b):
     return truoc[-1]
 
 
+def _tang_tuong_phan_bien_clahe(vung_bgr):
+    """Tăng tương phản cục bộ trên kênh độ chói L (không gian LAB) để cứu biển số bị tối hoặc chói đèn."""
+    lab = cv2.cvtColor(vung_bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+    return cv2.cvtColor(cv2.merge((clahe.apply(l_chan), a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+
 def sim_bs(a, b):
     if not a and not b:
         return 1.0
@@ -249,6 +257,12 @@ class NhanDienBienSo:
                 imgsz_ky_tu = None
         self.imgsz_bien = IMGSZ
         self.imgsz_ky_tu = int(imgsz_ky_tu) if imgsz_ky_tu else _doc_imgsz_metadata(MO_HINH_KY_TU, IMGSZ)
+        self._bat_clahe = True
+        try:
+            import config as _cf_c
+            self._bat_clahe = bool(getattr(_cf_c, "BAT_CLAHE_BIEN_TOI", True))
+        except Exception:
+            self._bat_clahe = True
         self._khoa_chay = threading.Lock()
         self.m_bien = YOLO(MO_HINH_BIEN, task="detect")
         self.m_ky_tu = YOLO(MO_HINH_KY_TU, task="detect")
@@ -286,23 +300,52 @@ class NhanDienBienSo:
         if vung.size == 0:
             return {"thay_bien": False, **t}
 
-        s = time.perf_counter()
-        rk = self.m_ky_tu(vung, imgsz=self.imgsz_ky_tu, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]
-        t["nhan_dang_ky_tu_ms"] = (time.perf_counter() - s) * 1000
+        def _giai_ma_ky_tu(anh_vung):
+            s_m = time.perf_counter()
+            rk_i = self.m_ky_tu(anh_vung, imgsz=self.imgsz_ky_tu, conf=CONF_KY_TU, agnostic_nms=True, verbose=False)[0]
+            hop_i = rk_i.boxes.xyxy.cpu().numpy() if len(rk_i.boxes) else np.zeros((0, 4))
+            nhan_i = [self.m_ky_tu.names[int(c)] for c in rk_i.boxes.cls] if len(rk_i.boxes) else []
+            conf_tb_i = float(rk_i.boxes.conf.mean()) if len(rk_i.boxes) else 0.0
+            conf_min_i = float(rk_i.boxes.conf.min()) if len(rk_i.boxes) else 0.0
+            ocr_ms_i = (time.perf_counter() - s_m) * 1000
+            s_h = time.perf_counter()
+            tho_i = xep_ky_tu(hop_i, nhan_i)
+            sua_i = hau_ky(tho_i)
+            hop_le_i = dung_dinh_dang(sua_i)
+            hk_ms_i = (time.perf_counter() - s_h) * 1000
+            return nhan_i, conf_tb_i, conf_min_i, tho_i, sua_i, hop_le_i, ocr_ms_i, hk_ms_i
 
-        s = time.perf_counter()
-        hop = rk.boxes.xyxy.cpu().numpy() if len(rk.boxes) else np.zeros((0, 4))
-        nhan = [self.m_ky_tu.names[int(c)] for c in rk.boxes.cls] if len(rk.boxes) else []
-        tho = xep_ky_tu(hop, nhan)
-        sua = hau_ky(tho)
+        nhan, conf_kt, _conf_min, tho, sua, hop_le, ocr_ms, hk_ms = _giai_ma_ky_tu(vung)
+        bien1 = "".join(sua)
+        dung_clahe = False
+
+        # Chỉ kích hoạt nhánh cứu sáng LAB-CLAHE khi lượt đầu chưa khớp định dạng biển VN NHƯNG đã thấy nền tảng
+        # tối thiểu 5 ký tự (biển thật bị tối/lóa một phần). Khi biển bị che kín/bùn bẩn (L1, < 5 ký tự),
+        # tuyệt đối không ép CLAHE sinh biển ảo làm chặn cứng chiều RA trước khi xét FaceID dự phòng.
+        if (self._bat_clahe and not hop_le and len(bien1) >= 5
+                and vung.ndim == 3 and vung.shape[2] == 3 and vung.dtype == np.uint8):
+            s_cl = time.perf_counter()
+            vung_cl = _tang_tuong_phan_bien_clahe(vung)
+            cl_ms = (time.perf_counter() - s_cl) * 1000
+            nhan2, conf_kt2, conf_min2, tho2, sua2, hop_le2, ocr_ms2, hk_ms2 = _giai_ma_ky_tu(vung_cl)
+            ocr_ms += cl_ms + ocr_ms2
+            hk_ms += hk_ms2
+            bien2 = "".join(sua2)
+            dong_thuan = sim_bs(bien1, bien2) >= 0.55 and conf_kt2 >= 0.55 and conf_min2 >= 0.35
+            if dong_thuan and (hop_le2 or (min(len(nhan2), 9), conf_kt2) > (min(len(nhan), 9), conf_kt)):
+                nhan, conf_kt, tho, sua, hop_le = nhan2, conf_kt2, tho2, sua2, hop_le2
+                dung_clahe = True
+
+        t["nhan_dang_ky_tu_ms"] = ocr_ms
+        t["hau_ky_ms"] = hk_ms
         bien = "".join(sua)
-        t["hau_ky_ms"] = (time.perf_counter() - s) * 1000
 
         return {"thay_bien": True, "bien_so": bien, "chuoi_tho": "-".join(tho),
-                "dong": sua, "dung_dinh_dang": dung_dinh_dang(sua),
+                "dong": sua, "dung_dinh_dang": hop_le,
                 "tin_cay_bien": round(conf_bien, 3),
-                "tin_cay_ky_tu_tb": round(float(rk.boxes.conf.mean()), 3) if len(rk.boxes) else 0.0,
-                "so_ky_tu": len(nhan), "khung": (x1, y1, x2, y2), **t}
+                "tin_cay_ky_tu_tb": round(conf_kt, 3),
+                "so_ky_tu": len(nhan), "khung": (x1, y1, x2, y2),
+                "clahe_rescued": dung_clahe, **t}
 
 
 def luu_anh(anh, kq, duong_dan):

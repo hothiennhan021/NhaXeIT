@@ -95,8 +95,8 @@ def post_gate_event(session, payload, so_lan=None, timeout=None):
         attempt += 1
         try:
             resp = session.post(SERVER_URL, json=payload, timeout=timeout)
-            if resp.status_code == 401:
-                raise PermissionError("Sai DEVICE_API_KEY (HTTP 401)")
+            if resp.status_code == 401 or (resp.status_code == 429 and resp.headers.get("X-Auth-Throttle") == "1"):
+                raise PermissionError(f"Sai DEVICE_API_KEY (HTTP {resp.status_code})")
             resp.raise_for_status()
             return resp.json()
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
@@ -138,11 +138,13 @@ def ty_le_bien(a, b):
 
 def bien_chac_khop(kq, bien_goi_y=None):
     """True khi chắc server sẽ cho qua bằng biển số → khỏi tính vector mặt (~150–190 ms trên Pi).
-    Biển sai định dạng / bị che / đọc nhầm thì luôn lấy mặt để server có dữ liệu dự phòng."""
+    Biển sai định dạng / bị che / đọc nhầm / chỉ suy ra từ CLAHE khi chưa biết biển đăng ký thì luôn lấy thêm mặt."""
     if not (kq.get("thay_bien") and kq.get("dung_dinh_dang")):
         return False
     if bien_goi_y:
         return ty_le_bien(bien_goi_y, kq.get("bien_so")) >= NGUONG_BIEN_SERVER
+    if kq.get("clahe_rescued"):
+        return False
     return kq.get("tin_cay_bien", 0.0) >= PLATE_CONF_MIN
 
 
@@ -222,6 +224,7 @@ def thu_thap(frame, frame_face, plate_model, face_model, bien_goi_y=None, kq_bie
     return {
         "plate": plate_number,
         "plate_conf": plate_conf,
+        "clahe_rescued": bool(kq.get("clahe_rescued", False)),
         "face_vec": face_vec,
         "bo_mat": bo_mat,
         "stage_ms": stage_ms,
@@ -235,6 +238,7 @@ def tao_payload(uid_rfid, direction, gate_id, tt, lane_mode="auto", occurred_at=
         "uid_rfid": uid_rfid,
         "direction": direction,
         "plate_read": (tt["plate"][:20] if tt["plate"] else None),
+        "plate_clahe_only": bool(tt.get("clahe_rescued", False)),
         "face_embedding": tt["face_vec"].tolist() if tt["face_vec"] is not None else None,
         "lane_mode": lane_mode,
         "occurred_at": round(float(occurred_at if occurred_at is not None else time.time()), 3),
@@ -266,6 +270,7 @@ def xu_ly_su_kien(session, uid_rfid, direction, gate_id, frame, frame_face, plat
     bien_dk_sv = data.get("plate_registered") or ""
     xung_dot_bien_ra = (
         str(direction).upper() == "OUT"
+        and not tt.get("clahe_rescued")
         and bien_dk_sv
         and tt.get("plate")
         and la_bien_vn(tt["plate"])

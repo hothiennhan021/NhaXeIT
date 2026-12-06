@@ -192,6 +192,7 @@ class Demo:
             "bien_ms": 0.0 if kq_san is not None else kq.get("phat_hien_bien_ms", 0.0),
             "ky_tu_ms": 0.0 if kq_san is not None else kq.get("nhan_dang_ky_tu_ms", 0.0),
             "spec_hit": kq_san is not None,
+            "clahe_rescued": bool(kq.get("clahe_rescued", False)),
         }
         return anh, bien, ms, ghi_chu
 
@@ -315,8 +316,9 @@ class Demo:
             return self.cho_ra(the, cd, bien, luot, s_bs, None, "bien_so", t0)
 
         # P0-01: Bảng quyết định biển số 3 trạng thái ở chiều RA.
-        # Nếu camera đọc rõ một biển số Việt Nam hợp lệ nhưng khác hẳn xe đăng ký (< 55%), từ chối cứng (chặn tráo xe).
-        if bien and bien_doi_chieu and la_bien_vn(bien) and s_bs_dc is not None and s_bs_dc < NGUONG_BS_XUNG_DOT:
+        # Nếu camera đọc rõ trực tiếp trên khung thô một biển số Việt Nam hợp lệ nhưng khác hẳn xe đăng ký (< 55%), từ chối cứng.
+        ro_bien_khung_tho = not self._kq_bien_cuoi.get("clahe_rescued", False)
+        if bien and ro_bien_khung_tho and bien_doi_chieu and la_bien_vn(bien) and s_bs_dc is not None and s_bs_dc < NGUONG_BS_XUNG_DOT:
             self.stage_cuoi = {
                 "chup_ms": round(chup_ms, 1),
                 "bien_ms": round(self._kq_bien_cuoi.get("bien_ms", 0.0), 1),

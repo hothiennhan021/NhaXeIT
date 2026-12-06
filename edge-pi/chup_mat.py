@@ -1,13 +1,18 @@
 import cv2
 import os
 import sys
+import threading
 import time
 
 # Cách dùng: python chup_mat.py <ten>
 #   Enter      : chụp ảnh tiếp theo
 #   l + Enter  : chụp lại ảnh vừa chụp
 #   q + Enter  : thoát
-ten = sys.argv[1]
+if len(sys.argv) < 2 or not sys.argv[1].strip():
+    raise SystemExit("Cách dùng: python chup_mat.py <ten_nguoi>")
+ten = os.path.basename(sys.argv[1].strip())
+if not ten or ten in (".", ".."):
+    raise SystemExit("Tên thư mục người đăng ký không hợp lệ")
 
 # (tên phase, việc cần chuẩn bị, danh sách tư thế từng ảnh)
 PHASE = [
@@ -27,22 +32,70 @@ PHASE = [
 DS = [(p, chuan_bi, tu_the) for p, chuan_bi, ds in PHASE for tu_the in ds]
 TONG = len(DS)
 
-os.makedirs(f"mat/{ten}", exist_ok=True)
-cap = cv2.VideoCapture(0, cv2.CAP_V4L2)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-if not cap.isOpened():
-    raise SystemExit("Không mở được camera. Kiểm tra: ls /dev/video*")
+thu_muc_dich = os.path.join("mat", ten)
+os.makedirs(thu_muc_dich, exist_ok=True)
 
 
-def khung_moi(giay):
-    """Đọc liên tục trong 'giay' giây (xả khung cũ, cho camera chỉnh sáng), trả khung cuối."""
-    t0, khung = time.time(), None
-    while time.time() - t0 < giay or khung is None:
-        ok, k = cap.read()
-        if ok:
-            khung = k
-    return khung
+class _DocCameraCoHan:
+    """Đọc camera trên luồng nền daemon để luôn áp được thời hạn đơn điệu (monotonic deadline)
+    ngay cả khi VideoCapture mở thiết bị hoặc cap.read() bị treo cứng trong driver hệ điều hành."""
+
+    def __init__(self, chi_so=0, han_mo_giay=5.0):
+        self._khoa = threading.Lock()
+        self._khung = None
+        self._ts_khung = 0.0
+        self._da_mo = threading.Event()
+        self._mo_ok = False
+        self._chay = True
+        threading.Thread(target=self._luong_doc, args=(chi_so,), daemon=True).start()
+        if not self._da_mo.wait(timeout=han_mo_giay) or not self._mo_ok:
+            self._chay = False
+            raise SystemExit("Không mở được camera (quá hạn hoặc thiết bị bận). Kiểm tra: ls /dev/video*")
+
+    def _luong_doc(self, chi_so):
+        backend = cv2.CAP_V4L2 if os.name == "posix" else cv2.CAP_ANY
+        cap = cv2.VideoCapture(chi_so, backend)
+        if not cap.isOpened():
+            self._da_mo.set()
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self._mo_ok = True
+        self._da_mo.set()
+        try:
+            while self._chay:
+                ok, k = cap.read()
+                if ok and k is not None:
+                    ts_m = time.monotonic()
+                    with self._khoa:
+                        self._khung = k
+                        self._ts_khung = ts_m
+                else:
+                    time.sleep(0.01)
+        finally:
+            cap.release()
+
+    def khung_moi(self, giay):
+        t0 = time.monotonic()
+        moc_on_dinh = t0 + max(0.0, float(giay))
+        han_toi_da = moc_on_dinh + 4.0
+        while True:
+            now_m = time.monotonic()
+            if now_m >= moc_on_dinh:
+                with self._khoa:
+                    if self._khung is not None and self._ts_khung >= moc_on_dinh:
+                        return self._khung.copy()
+            if now_m >= han_toi_da:
+                self._chay = False
+                raise SystemExit("Mất kết nối camera khi đang đọc khung hình (quá thời hạn)")
+            time.sleep(0.02)
+
+    def dong(self):
+        self._chay = False
+
+
+cam = _DocCameraCoHan(0)
+khung_moi = cam.khung_moi
 
 
 print(f"Chụp {TONG} ảnh cho '{ten}'. Không đeo khẩu trang, không dùng mũ fullface.")
@@ -71,9 +124,12 @@ while i < TONG:
         continue
     # đầu phase có thể vừa đổi đèn/mũ: chờ lâu hơn cho camera chỉnh sáng
     khung = khung_moi(2 if doi_phase else 0.4)
-    cv2.imwrite(f"mat/{ten}/{i+1:02d}.jpg", khung)
+    tep_anh = os.path.join(thu_muc_dich, f"{i+1:02d}.jpg")
+    if not cv2.imwrite(tep_anh, khung):
+        print(f"   ! Không ghi được tệp {tep_anh} (kiểm tra quyền ghi / dung lượng đĩa), hãy thử chụp lại")
+        continue
     print(f"   Đã chụp {i+1:02d}.jpg")
     i += 1
 
-cap.release()
-print(f"\nXong: mat/{ten}/ có {i} ảnh. Nhớ BẬT LẠI ĐÈN cho người tiếp theo.")
+cam.dong()
+print(f"\nXong: {thu_muc_dich}/ có {i} ảnh. Nhớ BẬT LẠI ĐÈN cho người tiếp theo.")
