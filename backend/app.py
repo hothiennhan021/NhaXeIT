@@ -103,7 +103,7 @@ def _parse_pgvector_text(raw: Optional[str]) -> Optional[List[float]]:
     if not s:
         return None
     try:
-        vec = [round(float(x), 5) for x in s.split(",")]
+        vec = [round(float(x), 8) for x in s.split(",")]
     except ValueError:
         return None
     return vec if len(vec) == FACE_DIM else None
@@ -889,9 +889,25 @@ def update_vehicle_inside_state(vehicle_id: int, data: VehicleInsideUpdateReques
         try:
             with db() as conn:
                 with conn.cursor() as cur:
+                    # Giữ đúng thứ tự khóa toàn cục như process_gate_event: advisory_lock(uid) TRƯỚC khi khóa dòng vehicles
+                    cur.execute(
+                        _TZ_SQL + """
+                        SELECT v.vehicle_id, c.uid_rfid
+                        FROM vehicles v
+                        LEFT JOIN cards c ON v.card_id = c.card_id
+                        WHERE v.vehicle_id = %s;
+                        """,
+                        (vehicle_id,),
+                    )
+                    veh_info = cur.fetchone()
+                    if not veh_info:
+                        raise HTTPException(status_code=404, detail="Không tìm thấy phương tiện!")
+                    if veh_info.get("uid_rfid"):
+                        cur.execute("SELECT pg_advisory_xact_lock(hashtext(UPPER(TRIM(%s))));", (veh_info["uid_rfid"],))
+
                     wrote = True
                     cur.execute(
-                        _TZ_SQL + " UPDATE vehicles SET is_inside = %s WHERE vehicle_id = %s "
+                        "UPDATE vehicles SET is_inside = %s WHERE vehicle_id = %s "
                         "RETURNING vehicle_id, card_id, plate_number, is_inside;",
                         (new_inside, vehicle_id),
                     )
@@ -905,7 +921,8 @@ def update_vehicle_inside_state(vehicle_id: int, data: VehicleInsideUpdateReques
                         INSERT INTO parking_logs (event_id, gate_id, card_id, vehicle_id, direction, plate_read,
                                                   result, reason, event_time)
                         VALUES (%s, NULL, %s, %s, %s, %s, 'ALLOWED',
-                                'Quản trị viên điều chỉnh vị trí phương tiện trên Web Admin', LOCALTIMESTAMP)
+                                'Quản trị viên điều chỉnh vị trí phương tiện trên Web Admin',
+                                (CLOCK_TIMESTAMP() AT TIME ZONE 'Asia/Ho_Chi_Minh'))
                         ON CONFLICT (event_id) DO NOTHING;
                         """,
                         (adm_eid, row["card_id"], row["vehicle_id"], "IN" if new_inside else "OUT", row["plate_number"]),
@@ -975,7 +992,7 @@ def sync_edge_cache(
             inside_uids = []
             user_ids = []
             profile_hasher = hashlib.sha256()
-            profile_hasher.update(f"v2|ft={FACE_THRESHOLD:.2f}|".encode("utf-8"))
+            profile_hasher.update(f"v2.1|ft={FACE_THRESHOLD:.2f}|".encode("utf-8"))
 
             for r in rows:
                 uid = r["uid_rfid"] or ""
@@ -1209,7 +1226,7 @@ WITH card_ok AS (
            %(sim_bs)s, %(sim_km)s, %(face_used)s,
            CASE WHEN %(allowed)s AND NOT EXISTS (SELECT 1 FROM card_ok) THEN 'DENIED' ELSE %(result)s END,
            CASE WHEN %(allowed)s AND NOT EXISTS (SELECT 1 FROM card_ok) THEN 'Thẻ vừa bị khóa trong lúc xử lý' ELSE %(reason)s END,
-           COALESCE(to_timestamp(%(ev_ts)s)::timestamp, LOCALTIMESTAMP)
+           COALESCE(to_timestamp(%(ev_ts)s)::timestamp, (CLOCK_TIMESTAMP() AT TIME ZONE 'Asia/Ho_Chi_Minh'))
     ON CONFLICT (event_id) DO NOTHING
     RETURNING log_id, result, reason, event_time
 ), upd AS (
@@ -1240,7 +1257,7 @@ SELECT (SELECT log_id FROM ins) AS log_id,
 _GATE_EARLY_DENY_SQL = """
 INSERT INTO parking_logs (event_id, gate_id, card_id, vehicle_id, direction, plate_read, result, reason, event_time)
 VALUES (%(eid)s, %(gate)s, %(card)s, %(veh)s, %(dir)s, %(plate)s, 'DENIED', %(reason)s,
-        COALESCE(to_timestamp(%(ev_ts)s)::timestamp, LOCALTIMESTAMP))
+        COALESCE(to_timestamp(%(ev_ts)s)::timestamp, (CLOCK_TIMESTAMP() AT TIME ZONE 'Asia/Ho_Chi_Minh')))
 ON CONFLICT (event_id) DO NOTHING
 RETURNING log_id;
 """

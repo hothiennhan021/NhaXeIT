@@ -219,6 +219,8 @@ class TramGUI:
                 print(f"LỖI: {type(e).__name__}: {e}")
                 self.tram.barrier.dong()
                 self.tram.tb.hien("LỖI HỆ THỐNG", "Quẹt lại thẻ")
+                self.tram._an_toan("ghi do_tre.csv", self.tram.ghi_do_tre, self.tram.chieu, uid, "",
+                                   "LOI", f"{type(e).__name__}: {e}", (time.monotonic() - ts_quet) * 1000.0, "KHONG")
             self.ban = False
             self._ve_cho = time.monotonic() + cf.THONG_BAO_GIU_GIAY
 

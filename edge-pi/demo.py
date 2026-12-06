@@ -128,7 +128,7 @@ class NguonAnhFile:
 
 # ---------------------------------------------------------------------- demo
 class Demo:
-    def __init__(self, cam_bien, cam_mat=None, nguon=None):
+    def __init__(self, cam_bien, cam_mat=None, nguon=None, cho_phuc_hoi_cam=False):
         print("Đang tải mô hình và mở camera..." if nguon is None else "Đang tải mô hình...")
         t = time.perf_counter()
         self.bs = NhanDienBienSo()
@@ -137,9 +137,29 @@ class Demo:
             self.cam_bien = self.cam_mat = nguon
             self.mot_cam = True
         else:
-            self.cam_bien = CameraNen(cam_bien)
             self.mot_cam = cam_mat is None or cam_mat == cam_bien
-            self.cam_mat = self.cam_bien if self.mot_cam else CameraNen(cam_mat)
+            if cho_phuc_hoi_cam and not self.mot_cam:
+                # Khi cấu hình 2 camera: nếu 1 trong 2 lỗi lúc khởi động lạnh nhưng chiếc kia vẫn sống, giữ trạm chạy dự phòng
+                loi_dau = None
+                try:
+                    self.cam_bien = CameraNen(cam_bien)
+                except SystemExit as e:
+                    loi_dau = e
+                    self.cam_bien = None
+                try:
+                    self.cam_mat = CameraNen(cam_mat)
+                except SystemExit as e:
+                    loi_dau = loi_dau or e
+                    self.cam_mat = None
+                if self.cam_bien is None and self.cam_mat is None:
+                    raise SystemExit(loi_dau or "Không mở được cả 2 camera lúc khởi động")
+                if self.cam_bien is None:
+                    print(f"[CAMERA] Khởi động chưa mở được camera biển ({loi_dau}) → dùng tạm camera mặt & tự phục hồi nền", flush=True)
+                elif self.cam_mat is None:
+                    print(f"[CAMERA] Khởi động chưa mở được camera mặt ({loi_dau}) → dùng tạm camera biển & tự phục hồi nền", flush=True)
+            else:
+                self.cam_bien = CameraNen(cam_bien)
+                self.cam_mat = self.cam_bien if self.mot_cam else CameraNen(cam_mat)
         self.cu_dan = doc_json(FILE_CU_DAN)
         self.bai_xe = doc_json(FILE_BAI_XE)
         self.mau = {the: np.load(cd["vector_mau"]) for the, cd in self.cu_dan.items()
@@ -189,6 +209,7 @@ class Demo:
 
     def xe_vao(self, the, anh_bien_san=None, kq_bien_san=None):
         t0 = time.perf_counter()
+        self.stage_cuoi = {}
         gio = datetime.now().strftime("%Y%m%d_%H%M%S")
         cd = self.cu_dan.get(the)
         if cd is None:
@@ -262,6 +283,7 @@ class Demo:
 
     def xe_ra(self, the, anh_bien_san=None, kq_bien_san=None):
         t0 = time.perf_counter()
+        self.stage_cuoi = {}
         gio = datetime.now().strftime("%Y%m%d_%H%M%S")
         cd = self.cu_dan.get(the, {"ten": "-"})
         luot = self.bai_xe.get(the)
@@ -347,8 +369,9 @@ class Demo:
     def dong(self):
         if getattr(self, "_pool_ai", None) is not None:
             self._pool_ai.shutdown(wait=False)
-        self.cam_bien.dong()
-        if not self.mot_cam:
+        if self.cam_bien is not None:
+            self.cam_bien.dong()
+        if not self.mot_cam and self.cam_mat is not None:
             self.cam_mat.dong()
 
 

@@ -263,8 +263,17 @@ def xu_ly_su_kien(session, uid_rfid, direction, gate_id, frame, frame_face, plat
     data = gui_su_kien(session, tao_payload(uid_norm, direction, gate_id, tt))
     if "plate_registered" in data:
         _BIEN_SERVER[uid_norm] = data["plate_registered"]
+    bien_dk_sv = data.get("plate_registered") or ""
+    xung_dot_bien_ra = (
+        str(direction).upper() == "OUT"
+        and bien_dk_sv
+        and tt.get("plate")
+        and la_bien_vn(tt["plate"])
+        and ty_le_bien(bien_dk_sv, tt["plate"]) < NGUONG_BIEN_XUNG_DOT
+    )
     if (tt.get("bo_mat") and data.get("result") == "DENIED" and not data.get("face_used")
-            and "plate_registered" in data and data.get("status") != "ignored" and frame_face is not None):
+            and "plate_registered" in data and data.get("status") != "ignored"
+            and not xung_dot_bien_ra and frame_face is not None):
         print("[FACE]  Server báo lệch biển và chưa có mặt → lấy vector mặt, gửi lại")
         tt["face_vec"] = face_model.vector(frame_face)
         if tt["face_vec"] is not None:

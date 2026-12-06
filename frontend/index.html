@@ -460,7 +460,7 @@
                     : mode === 'DEGRADED'
                     ? '<span class="badge bg-warning text-dark">● CHẠY SUY GIẢM (CHE GIẤU LỖI)</span>'
                     : mode === 'STALE'
-                    ? '<span class="badge bg-secondary">● MẤT TÍN HIỆU (&gt; 2 phút)</span>'
+                    ? `<span class="badge bg-secondary">● MẤT TÍN HIỆU (&gt; ${g.online_mode === 'IDLE' ? '24 giờ' : '2 phút'})</span>`
                     : '<span class="badge badge-denied">● OFFLINE CỤC BỘ</span>';
 
                 const hwPill = (label, ok) => ok === null || ok === undefined
@@ -487,7 +487,7 @@
                 const specNote = hasSpecRate ? `, đọc trước trúng ${escapeHtml(Number(st.spec_hit_rate).toFixed(1))}%` : '';
                 const stageHtml = totalStage > 0 ? `
                     <div class="mt-2 pt-2 border-top small">
-                        <div class="text-muted mb-1">Phân rã thời gian xử lý trung bình (<code>% CPU stage</code> — tổng ${Math.round(totalStage)} ms${specNote}):</div>
+                        <div class="text-muted mb-1">Phân rã thời gian thực thi từng khâu (tổng các khâu ${Math.round(totalStage)} ms${specNote}):</div>
                         <div class="d-flex flex-wrap gap-2">
                             ${stageKeys.filter(([k]) => Number(st[k]) > 0).map(([k, lbl, color]) => {
                                 const v = Number(st[k]);

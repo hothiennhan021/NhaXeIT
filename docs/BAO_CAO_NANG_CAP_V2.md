@@ -107,5 +107,5 @@ Do ràng buộc chi phí mua thêm bằng **0 VNĐ**, hệ thống vẫn tồn t
    - **Phụ lục 1:** Đề cương (Proposal), phân công nhiệm vụ, quy chế làm việc nhóm và biểu đồ Gantt tuần 1–15.
    - **Phụ lục 2:** Sơ đồ nguyên lý đấu nối Header J8 40 chân (nguồn rời Servo + tụ lọc, SPI0 RC522, 2 Webcam USB) và sơ đồ khối SoC Broadcom BCM2711.
    - **Phụ lục 3:** Sơ đồ kiến trúc phần mềm nhúng 4 lớp và lưu đồ giải thuật xác thực kép + đồng bộ `Edge Cache ETag`.
-   - **Phụ lục 4:** Lược đồ CSDL quan hệ 8 bảng trên Neon PostgreSQL (`init_parking_db.sql`) và 2 bảng SQLite tại biên (`offline_queue.db`, `ft_log.db`).
+   - **Phụ lục 4:** Lược đồ CSDL quan hệ 8 bảng trên Neon PostgreSQL (`init_parking_db.sql`) và 2 tệp CSDL SQLite tại biên chứa 4 bảng cục bộ (`offline_queue.db` gồm `hang_doi`; `ft_log.db` gồm `phien`, `su_kien`, `nhip_song`).
    - **Phụ lục 5:** Bảng tự đánh giá mức độ hoàn thành của từng thành viên (chi tiết phần Mô hình AI + Nâng cấp Kiến trúc & Chịu lỗi `Release V2` của **Hồ Thiện Nhân** đối chiếu tại [`PHAN_CONG_VA_TRINH_BAY_HO_THIEN_NHAN.md`](./PHAN_CONG_VA_TRINH_BAY_HO_THIEN_NHAN.md)).

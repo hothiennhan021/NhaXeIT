@@ -49,6 +49,7 @@ RebootWatchdogSec=2min
 EOF
 
 echo "[3/3] Nạp lại systemd và kích hoạt dịch vụ nhaxe-tram.service..."
+systemctl daemon-reexec || true
 systemctl daemon-reload
 systemctl enable nhaxe-tram.service
 

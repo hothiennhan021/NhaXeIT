@@ -344,6 +344,7 @@ class KetNoiServer:
         self._cache_etag = None
         cu_cache = doc_json(getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json"))
         self._profile_hash = cu_cache.get("profile_hash") if isinstance(cu_cache, dict) else None
+        self._khoa_dong_bo = threading.Lock()           # tuần tự hóa các lần chạy dong_bo_cache
         self._ban_cong = threading.Event()              # Priority Scheduling: nhường đường khi có xe quẹt thẻ
         self._dang_gui = threading.Lock()
         self._dung = threading.Event()
@@ -459,76 +460,113 @@ class KetNoiServer:
         except Exception:                               # noqa: BLE001
             return []
 
-    def dong_bo_cache(self):
-        """Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector khuôn mặt từ Neon về bộ đệm cục bộ bằng ETag."""
-        if self._ban_cong.is_set():
+    def dong_bo_cache(self, session_rieng=None):
+        """Đồng bộ danh sách thẻ, trạng thái khóa, biển số và vector khuôn mặt từ Neon về bộ đệm cục bộ bằng ETag.
+        session_rieng: truyền session riêng của luồng cổng khi cần khôi phục trong_bai_server.json để không dùng
+        chung requests.Session giữa 2 luồng; khóa _khoa_dong_bo bảo đảm thứ tự tuần tự tuyệt đối."""
+        if session_rieng is None and self._ban_cong.is_set():
             return False
-        phien_trc = lay_phien_trong_bai()
-        co_tep_trong = os.path.exists("trong_bai_server.json")
-        # Nếu tệp trong_bai_server.json vừa bị xóa thủ công, bỏ qua If-None-Match để tải lại đầy đủ inside_uids từ server
-        hdr = {"If-None-Match": self._cache_etag} if (self._cache_etag and co_tep_trong) else {}
-        prm = {"known_profile_hash": self._profile_hash} if self._profile_hash else {}
-        try:
-            r = self.session.get(self.url_cache_sync, headers=hdr, params=prm, timeout=PING_TIMEOUT)
-            if r.status_code == 304:
-                self._cache_etag = r.headers.get("ETag") or self._cache_etag
-                return False
-            if r.status_code != 200:
-                return False
-            etag_moi = r.headers.get("ETag")
-            d = r.json()
-            if not isinstance(d, dict):
-                return False
-            tep_cache = getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json")
-        except Exception:                               # noqa: BLE001
-            return False
-
-        da_cap_nhat = False
-        luu_ho_so_ok = True
-        if d.get("profiles_modified") and isinstance(d.get("cards"), dict):
-            try:
-                hash_moi = d.get("profile_hash") or self._profile_hash
-                ghi_json(tep_cache, {
-                    "synced_from_server": True,
-                    "profile_hash": hash_moi,
-                    "face_threshold": d.get("face_threshold", 35.0),
-                    "cards": d["cards"],
-                    "updated_at": time.time(),
-                })
-                self._profile_hash = hash_moi
-                da_cap_nhat = True
-                if callable(self.on_cache_sync):
-                    self.on_cache_sync()
-            except Exception:                           # noqa: BLE001
-                luu_ho_so_ok = False
-
-        # Chỉ áp dụng snapshot inside_uids khi hàng đợi offline rỗng, cổng rảnh VÀ không có lượt quẹt mới xen vào lúc chờ mạng
-        dong_bo_trong_ok = True
-        if isinstance(d.get("inside_uids"), list):
-            if self.so_cho_gui() == 0 and not self._ban_cong.is_set():
+        sess = session_rieng if session_rieng is not None else self.session
+        if not self._khoa_dong_bo.acquire(blocking=False):
+            if session_rieng is not None and not os.path.exists("trong_bai_server.json") and self.so_cho_gui() == 0:
+                # Luồng nền đang đồng bộ chậm: tải ngay inside_uids trên session_rieng (0 s chờ khóa, không đụng profile_hash/etag)
+                phien_khan = lay_phien_trong_bai()
                 try:
-                    with KHOA_TRONG_BAI:
-                        if (self.so_cho_gui() == 0 and not self._ban_cong.is_set()
-                                and lay_phien_trong_bai() == phien_trc):
-                            cache_hien = doc_json(tep_cache)
-                            cards_map = (cache_hien.get("cards") if isinstance(cache_hien, dict) else None) or {}
-                            trong_moi = {
-                                str(u).strip().upper(): (cards_map.get(str(u).strip().upper()) or {}).get("plate_number")
-                                for u in d["inside_uids"] if u
-                            }
-                            if not os.path.exists("trong_bai_server.json") or doc_json("trong_bai_server.json") != trong_moi:
-                                ghi_json("trong_bai_server.json", trong_moi)
-                        else:
-                            dong_bo_trong_ok = False
+                    rk = session_rieng.get(
+                        self.url_cache_sync,
+                        params={"known_profile_hash": self._profile_hash} if self._profile_hash else {},
+                        timeout=PING_TIMEOUT,
+                    )
+                    dk = rk.json() if rk.status_code == 200 else None
+                    if isinstance(dk, dict) and isinstance(dk.get("inside_uids"), list):
+                        tep_c = getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json")
+                        with KHOA_TRONG_BAI:
+                            if (not os.path.exists("trong_bai_server.json") and self.so_cho_gui() == 0
+                                    and lay_phien_trong_bai() == phien_khan):
+                                ch_map = (doc_json(tep_c).get("cards") or {}) if os.path.exists(tep_c) else {}
+                                ghi_json("trong_bai_server.json", {
+                                    str(u).strip().upper(): (ch_map.get(str(u).strip().upper()) or {}).get("plate_number")
+                                    for u in dk["inside_uids"] if u
+                                })
                 except Exception:                       # noqa: BLE001
-                    dong_bo_trong_ok = False
-            else:
-                dong_bo_trong_ok = False
+                    pass
+            return False
+        try:
+            if session_rieng is None and self._ban_cong.is_set():
+                return False
+            if session_rieng is not None and os.path.exists("trong_bai_server.json"):
+                # Luồng nền vừa tạo xong trong_bai_server.json trong lúc chờ khóa -> dùng ngay, khỏi gọi mạng lần 2
+                return False
+            phien_trc = lay_phien_trong_bai()
+            co_tep_trong = os.path.exists("trong_bai_server.json")
+            # Nếu tệp trong_bai_server.json vừa bị xóa thủ công, bỏ qua If-None-Match để tải lại đầy đủ inside_uids từ server
+            hdr = {"If-None-Match": self._cache_etag} if (self._cache_etag and co_tep_trong) else {}
+            prm = {"known_profile_hash": self._profile_hash} if self._profile_hash else {}
+            try:
+                r = sess.get(self.url_cache_sync, headers=hdr, params=prm, timeout=PING_TIMEOUT)
+                if r.status_code == 304:
+                    self._cache_etag = r.headers.get("ETag") or self._cache_etag
+                    return False
+                if r.status_code != 200:
+                    return False
+                etag_moi = r.headers.get("ETag")
+                d = r.json()
+                if not isinstance(d, dict):
+                    return False
+                tep_cache = getattr(cf, "FILE_EDGE_CACHE", "edge_cache_server.json")
+            except Exception:                           # noqa: BLE001
+                return False
 
-        # Chỉ chốt ETag khi cả hồ sơ lẫn danh sách xe trong bãi đều đã được áp dụng thành công
-        if luu_ho_so_ok and dong_bo_trong_ok and etag_moi:
-            self._cache_etag = etag_moi
-        return da_cap_nhat
+            da_cap_nhat = False
+            luu_ho_so_ok = True
+            if d.get("profiles_modified") and isinstance(d.get("cards"), dict):
+                try:
+                    hash_moi = d.get("profile_hash") or self._profile_hash
+                    ghi_json(tep_cache, {
+                        "synced_from_server": True,
+                        "profile_hash": hash_moi,
+                        "face_threshold": d.get("face_threshold", 35.0),
+                        "cards": d["cards"],
+                        "updated_at": time.time(),
+                    })
+                    self._profile_hash = hash_moi
+                    da_cap_nhat = True
+                    if callable(self.on_cache_sync):
+                        self.on_cache_sync()
+                except Exception:                       # noqa: BLE001
+                    luu_ho_so_ok = False
+
+            # Chỉ áp dụng snapshot inside_uids khi hàng đợi offline rỗng, cổng rảnh (hoặc chính luồng cổng yêu cầu khi thiếu tệp)
+            # VÀ không có lượt quẹt mới xen vào lúc chờ mạng (kiểm tra lại trực tiếp bên trong KHOA_TRONG_BAI)
+            dong_bo_trong_ok = True
+            if isinstance(d.get("inside_uids"), list):
+                if self.so_cho_gui() == 0 and (session_rieng is not None or not self._ban_cong.is_set()):
+                    try:
+                        with KHOA_TRONG_BAI:
+                            if (self.so_cho_gui() == 0
+                                    and (session_rieng is not None or not self._ban_cong.is_set())
+                                    and lay_phien_trong_bai() == phien_trc):
+                                cache_hien = doc_json(tep_cache)
+                                cards_map = (cache_hien.get("cards") if isinstance(cache_hien, dict) else None) or {}
+                                trong_moi = {
+                                    str(u).strip().upper(): (cards_map.get(str(u).strip().upper()) or {}).get("plate_number")
+                                    for u in d["inside_uids"] if u
+                                }
+                                if not os.path.exists("trong_bai_server.json") or doc_json("trong_bai_server.json") != trong_moi:
+                                    ghi_json("trong_bai_server.json", trong_moi)
+                            else:
+                                dong_bo_trong_ok = False
+                    except Exception:                   # noqa: BLE001
+                        dong_bo_trong_ok = False
+                else:
+                    dong_bo_trong_ok = False
+
+            # Chỉ chốt ETag khi cả hồ sơ lẫn danh sách xe trong bãi đều đã được áp dụng thành công
+            if luu_ho_so_ok and dong_bo_trong_ok and etag_moi:
+                self._cache_etag = etag_moi
+            return da_cap_nhat
+        finally:
+            self._khoa_dong_bo.release()
 
     def gui_nhip_tim(self, che_do_ep=None):
         """Đẩy trạng thái thiết bị, hàng đợi, MTTF/MTTR/Availability và cảnh báo hậu kiểm lên Web Admin (Bước 6–7)."""

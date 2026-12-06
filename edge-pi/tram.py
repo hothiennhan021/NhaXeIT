@@ -113,7 +113,8 @@ def chon_cam_mat(cam_bien, cam_mat):
     if cam_mat is None or cam_mat == cam_bien:
         return None
     import cv2
-    cap = cv2.VideoCapture(cam_mat, cv2.CAP_V4L2)
+    backend = cv2.CAP_V4L2 if os.name == "posix" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(cam_mat, backend)
     ok = cap.isOpened() and cap.read()[0]
     cap.release()
     if not ok:
@@ -188,7 +189,7 @@ def tao_tram_ai(cam_bien, cam_mat):
                 self.mau = {t: demo.np.load(cd["vector_mau"]) for t, cd in self.cu_dan.items()
                             if os.path.exists(cd.get("vector_mau") or "")}
 
-    return TramAI(cam_bien, cam_mat)
+    return TramAI(cam_bien, cam_mat, cho_phuc_hoi_cam=True)
 
 
 class BoDocTruocBienSo:
@@ -225,7 +226,7 @@ class BoDocTruocBienSo:
 
     def lay(self, anh_hien_tai):
         ttl = float(getattr(cf, "DOC_TRUOC_TTL_GIAY", 1.8))
-        sai_khac_max = float(getattr(cf, "DOC_TRUOC_SAI_KHAC_HOP_TOI_DA", 28.0))
+        sai_khac_max = float(getattr(cf, "DOC_TRUOC_SAI_KHAC_HOP_TOI_DA", 18.0))
         with self._khoa:
             if self._dem is None:
                 return None, None
@@ -343,11 +344,24 @@ class Tram:
             self.ai.cam_bien, self.ai.cam_mat = cb, cm
 
         # Chạy mồi 1 lần: lần suy luận đầu tiên của NCNN/onnxruntime chậm hơn ~300–400 ms,
-        # mồi trước để lượt quẹt thẻ đầu tiên của buổi demo không bị chậm (S-11)
+        # mồi trước để lượt quẹt thẻ đầu tiên của buổi demo không bị chậm (S-11); an toàn cả khi 1 hoặc 2 camera chưa cắm lúc bật máy
+        import numpy as np
         t = time.perf_counter()
-        anh = cb.chup()
-        self.ai.bs.chay(anh)
-        self.ai.km.vector(cm.chup() if self.hai_cam else anh)
+        anh_b_moi, anh_m_moi = None, None
+        if cb.ok:
+            try:
+                anh_b_moi = cb.chup()
+            except self.cl.CameraLoi:
+                anh_b_moi = None
+        if self.hai_cam and cm.ok:
+            try:
+                anh_m_moi = cm.chup()
+            except self.cl.CameraLoi:
+                anh_m_moi = None
+        anh_bs = anh_b_moi if anh_b_moi is not None else (anh_m_moi if anh_m_moi is not None else np.zeros((480, 640, 3), np.uint8))
+        anh_km = anh_m_moi if anh_m_moi is not None else anh_bs
+        self.ai.bs.chay(anh_bs)
+        self.ai.km.vector(anh_km)
         print(f"Đã chạy mồi mô hình ({(time.perf_counter() - t) * 1000:.0f} ms)")
 
         self.giam_sat = cl.GiamSat(cb, cm, self.hai_cam, self.dau_doc, barrier=self.barrier)
@@ -474,11 +488,16 @@ class Tram:
                 dong2 = "Thẻ bị khoá"
             else:
                 try:
+                    t_chup_b = time.perf_counter()
                     anh_hien_tai = self.ai.cam_bien.chup()
+                    chup_bien_ms = (time.perf_counter() - t_chup_b) * 1000
                     _, kq_san = self.bo_doc_truoc.lay(anh_hien_tai) if self.bo_doc_truoc else (None, None)
                     kq = (self.ai.xe_vao(the, anh_bien_san=anh_hien_tai, kq_bien_san=kq_san) if chieu == "vao"
                           else self.ai.xe_ra(the, anh_bien_san=anh_hien_tai, kq_bien_san=kq_san))
-                    self.stage_cuoi = dict(getattr(self.ai, "stage_cuoi", {}) or {})
+                    st_ai = dict(getattr(self.ai, "stage_cuoi", {}) or {})
+                    if st_ai:
+                        st_ai["chup_ms"] = round(float(st_ai.get("chup_ms", 0.0)) + chup_bien_ms, 1)
+                    self.stage_cuoi = st_ai
                 except self.cl.CameraLoi as e:                   # camera đang tự mở lại
                     print(f"[CAMERA] {e}")
                     self.tb.hien("TỪ CHỐI", "Camera lỗi – liên hệ bảo vệ")
@@ -633,8 +652,9 @@ class Tram:
         self.ket_noi.co_hoat_dong()
         if self.chieu == "tu_dong" and not os.path.exists(FILE_TRONG_BAI_SERVER) and self.ket_noi.online:
             # Nếu người dùng vừa chạy rm -f trong_bai_server.json trước buổi test, đồng bộ nhanh trạng thái từ server
+            # bằng chính session của luồng cổng (không tranh chấp self.session và không chờ luồng nền)
             try:
-                self.ket_noi.dong_bo_cache()
+                self.ket_noi.dong_bo_cache(session_rieng=self.server)
             except Exception:
                 pass
         with KHOA_TRONG_BAI:

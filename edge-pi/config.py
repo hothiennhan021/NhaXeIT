@@ -74,7 +74,7 @@ DOC_TRUOC_BIEN_SO = True
 DOC_TRUOC_TTL_GIAY = 1.8       # kết quả đọc trước có hiệu lực tối đa bao nhiêu giây
 DOC_TRUOC_CHU_KY_GIAY = 0.25   # chu kỳ dò chuyển động ROI khi trạm đang rảnh
 DOC_TRUOC_NGUONG_CHUYEN_DONG = 4.0
-DOC_TRUOC_SAI_KHAC_HOP_TOI_DA = 28.0  # sai khác mức xám tối đa tại hộp biển để commit kết quả đọc trước (chống xe nối đuôi)
+DOC_TRUOC_SAI_KHAC_HOP_TOI_DA = 18.0  # sai khác mức xám trung bình tối đa tại hộp biển để commit kết quả đọc trước (kèm P95 <= 45)
 
 # 5. Bảo vệ thẻ nhớ microSD NAND Flash bằng RAMDISK /dev/shm (Lecture 5 Embedded FS)
 DUNG_RAMDISK = True

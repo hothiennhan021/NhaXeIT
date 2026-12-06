@@ -23,11 +23,11 @@ EnvironmentFile=-/etc/default/nhaxe-tram
 Nice=-5
 OOMScoreAdjust=-500
 
-# Tự dò DISPLAY và XAUTHORITY động của phiên đồ họa đang chạy (tương thích cả X11 lẫn Wayland/Mutter sau mỗi lần boot)
-ExecStart=/bin/sh -c 'UID_CUR=$(id -u); export XDG_RUNTIME_DIR="/run/user/$UID_CUR"; for S in /tmp/.X11-unix/X*; do if [ -S "$S" ]; then export DISPLAY=":${S##*/X}"; break; fi; done; for XA in "/run/user/$UID_CUR/Xauthority" /run/user/$UID_CUR/.mutter-Xwaylandauth.* "$HOME/.Xauthority"; do if [ -f "$XA" ]; then export XAUTHORITY="$XA"; break; fi; done; exec /home/__NHAXE_USER__/nhaxe_env/bin/python -u __NHAXE_DIR__/tram_gui.py --server --toan-man-hinh'
+# Tự dò DISPLAY và XAUTHORITY động của phiên đồ họa đang chạy (tương thích cả X11 lẫn Wayland/Mutter sau mỗi lần boot; thoát $$ cho systemd)
+ExecStart=/bin/sh -c 'UID_CUR=$(id -u); if [ -n "$$UID_CUR" ]; then export XDG_RUNTIME_DIR="/run/user/$$UID_CUR"; fi; for S in /tmp/.X11-unix/X*; do if [ -S "$$S" ]; then export DISPLAY=":$${S##*/X}"; break; fi; done; for XA in "/run/user/$$UID_CUR/Xauthority" /run/user/$$UID_CUR/.mutter-Xwaylandauth.* "$$HOME/.Xauthority"; do if [ -f "$$XA" ]; then export XAUTHORITY="$$XA"; break; fi; done; exec /home/__NHAXE_USER__/nhaxe_env/bin/python -u __NHAXE_DIR__/tram_gui.py --server --toan-man-hinh'
 
 # Ghi nhận FAILURE vào ft_log.db khi tiến trình dừng bất thường để tính chính xác MTTR & Availability (Lecture 4)
-ExecStopPost=/bin/sh -c 'if [ "$SERVICE_RESULT" != "success" ]; then /home/__NHAXE_USER__/nhaxe_env/bin/python __NHAXE_DIR__/tools/ft.py loi tien_trinh "systemd ghi nhan dung bat thuong ($SERVICE_RESULT/$EXIT_STATUS) - tu khoi dong lai"; fi'
+ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" != "success" ]; then /home/__NHAXE_USER__/nhaxe_env/bin/python __NHAXE_DIR__/tools/ft.py loi tien_trinh "systemd ghi nhan dung bat thuong ($$SERVICE_RESULT/$$EXIT_STATUS) - tu khoi dong lai"; fi'
 
 Restart=on-failure
 RestartSec=2

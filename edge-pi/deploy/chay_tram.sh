@@ -28,7 +28,7 @@ while true; do
   # Chết ngay khi vừa khởi động (lỗi cấu hình, thiếu camera...) → giãn thời gian chờ để không
   # chạy lại liên tục làm nóng máy: 2, 4, 8, ... tối đa 60 s
   if [ $(( $(date +%s) - BD )) -lt 20 ]; then NHANH=$((NHANH+1)); else NHANH=0; fi
-  CHO=$(( 2 << (NHANH > 5 ? 5 : NHANH) )); [ $CHO -gt 60 ] && CHO=60; [ $NHANH -eq 0 ] && CHO=2
+  CHO=$(( 1 << (NHANH > 6 ? 6 : NHANH) )); [ $CHO -gt 60 ] && CHO=60; [ $NHANH -eq 0 ] && CHO=2
   echo "[chay_tram] tram_gui.py chết ($LYDO) – khởi động lại lần $LAN sau $CHO s"
   "$PY" tools/ft.py loi tien_trinh "tram_gui.py $LYDO – tự khởi động lại"
   sleep $CHO

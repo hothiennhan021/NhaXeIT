@@ -4,6 +4,6 @@
 [Desktop Entry]
 Type=Application
 Name=Tram Nha xe IT
-Exec=lxterminal --title="Tram Nha xe IT - log" -e bash -c "bash /home/piregface/nhaxe_it/deploy/chay_tram.sh --server --toan-man-hinh; read -p 'Tram da dung. Enter de dong.'"
+Exec=lxterminal --title="Tram Nha xe IT - log" -e bash -c "test -f ~/nhaxe_it/deploy/chay_tram.sh && cd ~/nhaxe_it || cd /home/piregface/nhaxe_it; bash deploy/chay_tram.sh --server --toan-man-hinh; read -p 'Tram da dung. Enter de dong.'"
 Terminal=false
 X-GNOME-Autostart-enabled=true
